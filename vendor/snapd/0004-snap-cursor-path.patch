@@ -1,0 +1,46 @@
+--- a/cmd/snapctl/tool/snap-exec/main.go	2026-11-19 15:16:07.885069798 +0200
++++ b/cmd/snapctl/tool/snap-exec/main.go	2026-11-19 15:16:07.889072857 +0200
+@@ -211,6 +211,23 @@
+ 		env.ExtendWithExpanded(eenv)
+ 	}
+ 
++	// snapd-dinit: snapd-theme-sync mirrors the host cursor themes into
++	// /var/lib/snapd/desktop/icons, which snaps cannot otherwise reach.
++	// Cursor loaders (libXcursor, libwayland-cursor) only search
++	// XCURSOR_PATH, so put the host mirror first: snaps then draw the same
++	// cursor as the rest of the desktop. (Desktop launchers in the command
++	// chain overwrite XCURSOR_PATH; see snap-cursor-path below.)
++	if app.Snap.Confinement != snap.ClassicConfinement {
++		const hostCursors = "/var/lib/snapd/desktop/icons"
++		p := env["XCURSOR_PATH"]
++		switch {
++		case p == "":
++			env["XCURSOR_PATH"] = "~/.local/share/icons:~/.icons:" + hostCursors + ":/usr/share/icons:/usr/share/pixmaps"
++		case !strings.Contains(":"+p+":", ":"+hostCursors+":"):
++			env["XCURSOR_PATH"] = hostCursors + ":" + p
++		}
++	}
++
+ 	// this is a workaround for the lack of an environment backend in interfaces
+ 	// where we want certain interfaces when connected to add environment
+ 	// variables to plugging snap apps, but this is a lot simpler as a
+@@ -256,7 +273,18 @@
+ 	fullCmd = append(fullCmd, cmdArgs...)
+ 	fullCmd = append(fullCmd, args...)
+ 
+-	fullCmd = append(absoluteCommandChain(app.Snap.MountDir(), app.CommandChain), fullCmd...)
++	chain := absoluteCommandChain(app.Snap.MountDir(), app.CommandChain)
++	// snapd-dinit: desktop-launch (gnome/kde extensions) resets XCURSOR_PATH
++	// to the runtime's own cursors. Run the host helper (/usr/lib/snapd is
++	// the host's, bind-mounted) as the last chain element to put the host
++	// cursor mirror back in front. Needs /bin/sh, absent on base: bare.
++	if len(chain) > 0 && app.Snap.Confinement != snap.ClassicConfinement {
++		const cursorHelper = "/usr/lib/snapd/snap-cursor-path"
++		if osutil.IsExecutable(cursorHelper) && osutil.FileExists("/bin/sh") {
++			chain = append(chain, cursorHelper)
++		}
++	}
++	fullCmd = append(chain, fullCmd...)
+ 
+ 	logger.StartupStageTimestamp("snap-exec to app")
+ 	if err := syscallExec(fullCmd[0], fullCmd, env.ForExec()); err != nil {

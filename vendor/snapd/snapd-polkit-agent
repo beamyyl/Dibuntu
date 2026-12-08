@@ -1,0 +1,18 @@
+#!/bin/sh
+# Polkit authentication agent for the turnstile session.
+#
+# turnstile runs the user's dinit (and dbus, and everything D-Bus activated
+# from it: terminals, apps launched through them) in its own logind session
+# (class "background"). The desktop's own polkit agent only covers the
+# graphical session, so polkit cannot ask for a password for anything in the
+# turnstile session -> "Authorization requires interaction" (snap-store, snap
+# install without sudo, pkexec from a terminal, ...).
+# This runs a standalone agent as a user dinit service, i.e. in that session.
+for a in /usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1 \
+         /usr/lib/polkit-kde-authentication-agent-1 \
+         /usr/lib/mate-polkit/polkit-mate-authentication-agent-1 \
+         /usr/bin/lxqt-policykit-agent; do
+    [ -x "$a" ] && exec "$a"
+done
+echo "snapd-polkit-agent: no polkit agent found (install polkit-gnome)" >&2
+exit 1

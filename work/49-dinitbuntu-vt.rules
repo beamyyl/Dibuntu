@@ -1,0 +1,15 @@
+polkit.addRule(function(action, subject) {
+    if (action.id !== "org.freedesktop.login1.chvt")
+        return polkit.Result.NOT_HANDLED;
+    try {
+        var result = polkit.spawn([
+            "/usr/local/lib/dinitbuntu/active-elogind-session",
+            String(subject.pid), subject.user
+        ]);
+        if (result === "active-local\n")
+            return polkit.Result.YES;
+    } catch (error) {
+        polkit.log("Could not check the active elogind session: " + error);
+    }
+    return polkit.Result.NOT_HANDLED;
+});

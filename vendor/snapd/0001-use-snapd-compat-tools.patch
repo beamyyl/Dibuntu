@@ -1,0 +1,142 @@
+diff -ru a/cmd/snapd/cli/cmd_run.go snapd-2.78/cmd/snapd/cli/cmd_run.go
+--- a/cmd/snapd/cli/cmd_run.go	2026-11-18 21:15:28.335053088 +0200
++++ b/cmd/snapd/cli/cmd_run.go	2026-11-18 21:15:28.405481240 +0200
+@@ -151,7 +151,7 @@
+ 	}
+ 	env["LC_MESSAGES"] = "C"
+ 	// Check if systemd is stopping (shutting down or rebooting).
+-	cmd := exec.Command("systemctl", "is-system-running")
++	cmd := exec.Command("/usr/lib/snapd/compat/systemctl", "is-system-running")
+ 	cmd.Env = env.ForExec()
+ 	stdout, err := cmd.Output()
+ 	// systemctl is-system-running returns non-zero for outcomes other than "running"
+diff -ru a/daemon/api_general.go snapd-2.78/daemon/api_general.go
+--- a/daemon/api_general.go	2026-11-18 21:15:28.396665872 +0200
++++ b/daemon/api_general.go	2026-11-18 21:15:28.404604117 +0200
+@@ -122,7 +122,7 @@
+ 
+ var setSystemdDetectVirt = func() {
+ 	// cache systemd-detect-virt output as it's unlikely to change :-)
+-	if buf, _, err := osutil.RunSplitOutput("systemd-detect-virt"); err == nil {
++	if buf, _, err := osutil.RunSplitOutput("/usr/lib/snapd/compat/systemd-detect-virt"); err == nil {
+ 		systemdVirt = string(bytes.TrimSpace(buf))
+ 	}
+ }
+diff -ru a/dirs/dirs.go snapd-2.78/dirs/dirs.go
+--- a/dirs/dirs.go	2026-11-18 21:15:28.365493817 +0200
++++ b/dirs/dirs.go	2026-11-18 21:15:28.408701316 +0200
+@@ -424,7 +424,7 @@
+ }
+ 
+ func SnapRuntimeServicesDirUnder(rootdir string) string {
+-	return filepath.Join(rootdir, "/run/systemd/system")
++	return filepath.Join(rootdir, "/run/snapd/systemd/system")
+ }
+ 
+ // SnapSystemdDirUnder returns the path to the systemd conf dir under
+diff -ru a/osutil/squashfs/fstype.go snapd-2.78/osutil/squashfs/fstype.go
+--- a/osutil/squashfs/fstype.go	2026-11-18 21:15:28.245111073 +0200
++++ b/osutil/squashfs/fstype.go	2026-11-18 21:15:28.403462674 +0200
+@@ -35,7 +35,7 @@
+ 		return false
+ 	}
+ 
+-	out, err := exec.Command("systemd-detect-virt", "--container").Output()
++	out, err := exec.Command("/usr/lib/snapd/compat/systemd-detect-virt", "--container").Output()
+ 	if err != nil {
+ 		return false
+ 	}
+diff -ru a/overlord/servicestate/servicestate.go snapd-2.78/overlord/servicestate/servicestate.go
+--- a/overlord/servicestate/servicestate.go	2026-11-18 21:15:28.383482333 +0200
++++ b/overlord/servicestate/servicestate.go	2026-11-18 21:15:28.406660174 +0200
+@@ -317,7 +317,7 @@
+ 	}
+ 
+ 	for _, cmd := range ctlcmds {
+-		argv := append([]string{"systemctl", cmd}, svcs...)
++		argv := append([]string{"/usr/lib/snapd/compat/systemctl", cmd}, svcs...)
+ 		desc := fmt.Sprintf("%s of %v", cmd, names)
+ 		// Give the systemctl a maximum time of 61 for now.
+ 		//
+diff -ru a/systemd/detect.go snapd-2.78/systemd/detect.go
+--- a/systemd/detect.go	2026-11-18 21:15:28.372607827 +0200
++++ b/systemd/detect.go	2026-11-18 21:15:28.403298058 +0200
+@@ -30,7 +30,7 @@
+ // system _is_ running a container. Ensuring that --container is passed is
+ // important.
+ func IsContainer() bool {
+-	err := exec.Command("systemd-detect-virt", "--quiet", "--container").Run()
++	err := exec.Command("/usr/lib/snapd/compat/systemd-detect-virt", "--quiet", "--container").Run()
+ 	return err == nil
+ }
+ 
+@@ -40,6 +40,6 @@
+ // with testutil.MockCommand. The zero exit code indicates that system _is_
+ // running a vm. Ensuring that --vm is passed is important.
+ func IsVirtualMachine() bool {
+-	err := exec.Command("systemd-detect-virt", "--quiet", "--vm").Run()
++	err := exec.Command("/usr/lib/snapd/compat/systemd-detect-virt", "--quiet", "--vm").Run()
+ 	return err == nil
+ }
+diff -ru a/systemd/systemd.go snapd-2.78/systemd/systemd.go
+--- a/systemd/systemd.go	2026-11-18 21:15:28.372637668 +0200
++++ b/systemd/systemd.go	2026-11-18 21:15:28.401014843 +0200
+@@ -133,7 +133,7 @@
+ // command is started before the function returns. The returned function
+ // blocks until the command completes and returns its output and error.
+ var systemctlAsyncCmd = func(args ...string) func() ([]byte, error) {
+-	cmd := exec.Command("systemctl", args...)
++	cmd := exec.Command("/usr/lib/snapd/compat/systemctl", args...)
+ 	var stdout, stderr bytes.Buffer
+ 	cmd.Stdout = &stdout
+ 	cmd.Stderr = &stderr
+@@ -341,7 +341,7 @@
+ 		args = append(args, "-u", svcs[i]) // this is why 2×
+ 	}
+ 
+-	return osutilStreamCommand("journalctl", args...)
++	return osutilStreamCommand("/usr/lib/snapd/compat/journalctl", args...)
+ }
+ 
+ func MockJournalctl(f func(svcs []string, n int, follow, namespaces bool) (io.ReadCloser, error)) func() {
+@@ -1878,14 +1878,14 @@
+ 		args = append(args, options...)
+ 	}
+ 	args = append(args, what, where)
+-	if output, err := exec.Command("systemd-mount", args...).CombinedOutput(); err != nil {
++	if output, err := exec.Command("/usr/lib/snapd/compat/systemd-mount", args...).CombinedOutput(); err != nil {
+ 		return osutil.OutputErr(output, err)
+ 	}
+ 	return nil
+ }
+ 
+ func (s *systemd) Umount(whatOrWhere string) error {
+-	if output, err := exec.Command("systemd-mount", "--umount", whatOrWhere).CombinedOutput(); err != nil {
++	if output, err := exec.Command("/usr/lib/snapd/compat/systemd-mount", "--umount", whatOrWhere).CombinedOutput(); err != nil {
+ 		return osutil.OutputErr(output, err)
+ 	}
+ 	return nil
+@@ -1915,7 +1915,7 @@
+ 	}
+ 	runArgs = append(runArgs, "--")
+ 	runArgs = append(runArgs, command...)
+-	cmd := exec.Command("systemd-run", runArgs...)
++	cmd := exec.Command("/usr/lib/snapd/compat/systemd-run", runArgs...)
+ 	cmd.Stdin = opts.Stdin
+ 
+ 	stdout, stderr, err := osutil.RunCmd(cmd)
+diff -ru a/usersession/userd/privileged_desktop_launcher.go snapd-2.78/usersession/userd/privileged_desktop_launcher.go
+--- a/usersession/userd/privileged_desktop_launcher.go	2026-11-18 21:15:28.382642935 +0200
++++ b/usersession/userd/privileged_desktop_launcher.go	2026-11-18 21:15:28.407817032 +0200
+@@ -100,9 +100,9 @@
+ 		// which specifies that the unit should be garbage collected
+ 		// even if it fails.
+ 		//   https://github.com/systemd/systemd/pull/7314
+-		args = append([]string{"systemd-run", "--user", "--collect", "--"}, args...)
++		args = append([]string{"/usr/lib/snapd/compat/systemd-run", "--user", "--collect", "--"}, args...)
+ 	} else if systemd.IsSystemdTooOld(err) {
+-		args = append([]string{"systemd-run", "--user", "--"}, args...)
++		args = append([]string{"/usr/lib/snapd/compat/systemd-run", "--user", "--"}, args...)
+ 	} else {
+ 		// systemd not available
+ 		return dbus.MakeFailedError(err)

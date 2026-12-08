@@ -1,0 +1,10 @@
+/better-ubuntu/
+/gnome-patch/
+/snapdinit/
+/work/ubuntu-target/
+/work/keyring/
+/work/snapd-pkg-extract/
+/work/turnstile-pkg/
+/work/artix-pkgs/*.pkg.tar.*
+/work/fix-dinit-root-readonly-as-root.sh
+__pycache__/

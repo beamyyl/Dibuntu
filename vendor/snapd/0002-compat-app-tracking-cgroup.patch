@@ -1,0 +1,158 @@
+--- a/cmd/snap-confine/snap-confine.c
++++ b/cmd/snap-confine/snap-confine.c
+@@ -22,6 +22,7 @@
+ #include <fcntl.h>
+ #include <glob.h>
+ #include <inttypes.h>
++#include <limits.h>
+ #include <linux/prctl.h>
+ #include <sched.h>
+ #include <signal.h>
+@@ -303,6 +304,110 @@
+     CAP_SETGID,  // to create the freezer cgroup
+ };
+ 
++/* snapd-compat: on systems not booted with systemd there is nobody to create
++ * the transient snap.<name>.<app>-<uuid>.scope tracking cgroup that "snap run"
++ * normally asks systemd for. Create it ourselves (we hold CAP_DAC_OVERRIDE at
++ * this point) and move into it, so that the device cgroup and
++ * refresh-app-awareness work the same way as with systemd.
++ *
++ * The scope is created below the caller's top-level cgroup, e.g.
++ * /sys/fs/cgroup/2/snapd-compat/<scope> for elogind session "2". elogind maps
++ * processes to login sessions by that first path component, so the app stays
++ * in the user's session; polkit (and everything else asking logind) needs
++ * that. Processes outside any such cgroup use /sys/fs/cgroup/snapd-compat.
++ * Failures are not fatal. */
++#define SC_COMPAT_CGROUP_ROOT "/sys/fs/cgroup"
++static void sc_compat_join_tracking_cgroup(const char *security_tag) {
++    if (!sc_cgroup_is_v2()) {
++        return;
++    }
++    if (access("/run/systemd/system", F_OK) == 0) {
++        return; /* systemd is running, it does the tracking */
++    }
++    char *own SC_CLEANUP(sc_cleanup_string) = sc_cgroup_v2_own_path_full();
++    char *unit SC_CLEANUP(sc_cleanup_string) = sc_security_tag_to_unit_name(security_tag);
++    if (own == NULL || unit == NULL) {
++        return;
++    }
++    const char *leaf = strrchr(own, '/');
++    leaf = leaf ? leaf + 1 : own;
++    size_t unit_len = strlen(unit);
++    if (strncmp(leaf, unit, unit_len) == 0 && (leaf[unit_len] == '-' || leaf[unit_len] == '.') &&
++        (sc_endswith(leaf, ".scope") || sc_endswith(leaf, ".service"))) {
++        debug("snapd-compat: already tracked in %s", own);
++        return;
++    }
++
++    /* first component of our own cgroup path ("/2/x/y" -> "2") */
++    char top[NAME_MAX + 1] = {0};
++    const char *p = own;
++    while (*p == '/') {
++        p++;
++    }
++    size_t top_len = strcspn(p, "/");
++    if (top_len > 0 && top_len < sizeof top && strncmp(p, "snapd-compat", top_len) != 0) {
++        memcpy(top, p, top_len);
++    }
++    char dir[PATH_MAX] = {0};
++    if (top[0] != '\0') {
++        sc_must_snprintf(dir, sizeof dir, SC_COMPAT_CGROUP_ROOT "/%s/snapd-compat", top);
++    } else {
++        sc_must_snprintf(dir, sizeof dir, SC_COMPAT_CGROUP_ROOT "/snapd-compat");
++    }
++    if (mkdir(dir, 0755) < 0 && errno != EEXIST) {
++        debug("snapd-compat: cannot create %s: %m", dir);
++        return;
++    }
++    /* garbage-collect empty scopes left behind by earlier invocations; rmdir
++     * of a populated cgroup fails with EBUSY, which is fine */
++    char pattern[PATH_MAX] = {0};
++    sc_must_snprintf(pattern, sizeof pattern, "%s/snap.*.scope", dir);
++    glob_t gl = {0};
++    if (glob(pattern, GLOB_NOSORT, NULL, &gl) == 0) {
++        for (size_t i = 0; i < gl.gl_pathc; i++) {
++            (void)rmdir(gl.gl_pathv[i]);
++        }
++    }
++    globfree(&gl);
++
++    char uuid[64] = {0};
++    FILE *f = fopen("/proc/sys/kernel/random/uuid", "r");
++    if (f == NULL) {
++        return;
++    }
++    if (fgets(uuid, sizeof uuid, f) == NULL) {
++        fclose(f);
++        return;
++    }
++    fclose(f);
++    uuid[strcspn(uuid, "\n")] = '\0';
++
++    char path[PATH_MAX] = {0};
++    sc_must_snprintf(path, sizeof path, "%s/%s-%s.scope", dir, unit, uuid);
++    if (mkdir(path, 0755) < 0) {
++        debug("snapd-compat: cannot create %s: %m", path);
++        return;
++    }
++    char procs[PATH_MAX] = {0};
++    sc_must_snprintf(procs, sizeof procs, "%s/cgroup.procs", path);
++    int fd = open(procs, O_WRONLY | O_CLOEXEC);
++    if (fd < 0) {
++        debug("snapd-compat: cannot open %s: %m", procs);
++        (void)rmdir(path);
++        return;
++    }
++    char pid[32] = {0};
++    int n = snprintf(pid, sizeof pid, "%d", (int)getpid());
++    if (write(fd, pid, n) != n) {
++        debug("snapd-compat: cannot move to %s: %m", path);
++        close(fd);
++        (void)rmdir(path);
++        return;
++    }
++    close(fd);
++    debug("snapd-compat: joined tracking cgroup %s", path);
++}
++
+ int main(int argc, char **argv) {
+     sc_error *err = NULL;
+ 
+@@ -540,6 +645,8 @@
+         sc_unlock(global_lock_fd);
+     }
+ 
++    sc_compat_join_tracking_cgroup(invocation.security_tag);
++
+     if (invocation.classic_confinement) {
+         enter_classic_execution_environment(&invocation, real_gid, saved_gid);
+     } else {
+--- a/sandbox/cgroup/tracking.go
++++ b/sandbox/cgroup/tracking.go
+@@ -17,6 +17,7 @@
+ 	"github.com/snapcore/snapd/dbusutil"
+ 	"github.com/snapcore/snapd/dirs"
+ 	"github.com/snapcore/snapd/logger"
++	"github.com/snapcore/snapd/osutil"
+ 	"github.com/snapcore/snapd/randutil"
+ 	"github.com/snapcore/snapd/systemd"
+ )
+@@ -51,6 +52,17 @@
+ 	}
+ 	logger.Debugf("creating transient scope %s", securityTag)
+ 
++	// snapd-compat: when systemd is not the init system nobody can create a
++	// transient scope over D-Bus. snap-confine joins a
++	// snap.<name>.<app>-<uuid>.scope cgroup by itself in that case.
++	if !osutil.IsDirectory("/run/systemd/system") {
++		if IsUnified() {
++			logger.Debugf("systemd not running, snap-confine will create the tracking cgroup")
++			return nil
++		}
++		return ErrCannotTrackProcess
++	}
++
+ 	// Session or system bus might be unavailable. To avoid being fragile
+ 	// ignore all errors when establishing session bus connection to avoid
+ 	// breaking user interactions. This is consistent with similar failure

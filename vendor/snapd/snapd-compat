@@ -1,0 +1,2018 @@
+#!/usr/bin/python3 -I
+# snapd-compat: emulates the subset of systemd tooling snapd relies on
+# (systemctl, systemd-run, systemd-mount, systemd-detect-virt, journalctl)
+# for systems running a non-systemd init (dinit, OpenRC, runit, s6).
+#
+# Dispatch is based on argv[0]; install as symlinks named after the tools in
+# /usr/lib/snapd/compat/.
+#
+# State:   /run/snapd-compat/<unit>.json
+# Logs:    /var/log/snapd-compat/<unit>.jsonl   (journal-like JSON lines)
+# Cgroups: /sys/fs/cgroup/snapd-compat/<unit>   (cgroup v2 only)
+
+import errno
+import fcntl
+import fnmatch
+import glob
+import json
+import os
+import re
+import select
+import shlex
+import signal
+import subprocess
+import sys
+import time
+
+PROG = os.path.basename(sys.argv[0])
+STATE_DIR = "/run/snapd-compat"
+LOG_DIR = "/var/log/snapd-compat"
+CG_ROOT = "/sys/fs/cgroup"
+CG_BASE = CG_ROOT + "/snapd-compat"
+SYSTEM_UNIT_DIRS = ["/etc/systemd/system", "/run/snapd/systemd/system",
+                    "/run/systemd/system", "/usr/local/lib/systemd/system",
+                    "/usr/lib/systemd/system", "/lib/systemd/system"]
+USER_UNIT_DIRS = ["/etc/systemd/user", "/usr/lib/systemd/user"]
+SYSTEMD_VERSION = 257
+DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin"
+LOG_MAX = 8 * 1024 * 1024
+BOOT_TARGETS = ["snapd.mounts.target", "multi-user.target",
+                "default.target", "timers.target", "sockets.target"]
+# environment a user service manager passes on to its services
+USER_ENV_PASS = ("HOME", "USER", "LOGNAME", "SHELL", "DBUS_SESSION_BUS_ADDRESS", "DISPLAY",
+                 "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "XDG_SESSION_TYPE",
+                 "XDG_SESSION_ID", "XDG_SEAT", "XDG_CURRENT_DESKTOP", "XDG_DATA_DIRS",
+                 "XDG_CONFIG_DIRS", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
+                 "XDG_CACHE_HOME")
+USER_MODE = False
+
+
+def user_home():
+    h = os.environ.get("HOME")
+    if not h:
+        import pwd
+        h = pwd.getpwuid(os.getuid()).pw_dir
+    return h
+
+
+def user_config_unit_dir():
+    return os.path.join(os.environ.get("XDG_CONFIG_HOME") or user_home() + "/.config", "systemd", "user")
+
+
+def set_user_mode():
+    """per-user service manager mode (systemctl --user), driven by the user's
+    dinit instance and the snapd session agent; no cgroups (not delegated)."""
+    global USER_MODE, STATE_DIR, LOG_DIR, CG_BASE, USER_UNIT_DIRS
+    USER_MODE = True
+    rt = os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid()
+    STATE_DIR = rt + "/snapd-compat"
+    LOG_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or user_home() + "/.local/state",
+                           "snapd-compat")
+    CG_BASE = None
+    USER_UNIT_DIRS = [user_config_unit_dir(), "/etc/systemd/user", rt + "/systemd/user",
+                      "/usr/local/lib/systemd/user", "/usr/lib/systemd/user"]
+
+
+def eprint(*a):
+    print(*a, file=sys.stderr)
+
+
+def now_us():
+    return int(time.time() * 1_000_000)
+
+
+# --------------------------------------------------------------------------
+# unit files
+
+
+def parse_unit_text(text, data):
+    section = None
+    cont = ""
+    for raw in text.splitlines():
+        line = cont + raw.strip()
+        cont = ""
+        if line.endswith("\\"):
+            cont = line[:-1] + " "
+            continue
+        if not line or line[0] in "#;":
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1]
+            data.setdefault(section, {})
+            continue
+        if section is None or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k, v = k.strip(), v.strip()
+        lst = data[section].setdefault(k, [])
+        if v == "":
+            lst.clear()  # empty assignment resets lists, like systemd
+        else:
+            lst.append(v)
+    return data
+
+
+class Unit:
+    def __init__(self, name, root="", user=None):
+        if user is None:
+            user = USER_MODE
+        self.name = name
+        self.root = root
+        self.user = user
+        self.dirs = [root + d for d in (USER_UNIT_DIRS if user else SYSTEM_UNIT_DIRS)]
+        self.path = None
+        self.masked = False
+        self.data = {}
+        for d in self.dirs:
+            p = os.path.join(d, name)
+            if os.path.lexists(p):
+                if os.path.islink(p) and os.readlink(p) == "/dev/null":
+                    self.masked = True
+                    break
+                if os.path.isfile(p):
+                    self.path = p
+                    break
+        if self.path:
+            with open(self.path, errors="replace") as f:
+                parse_unit_text(f.read(), self.data)
+            for d in reversed(self.dirs):
+                for conf in sorted(glob.glob(os.path.join(d, name + ".d", "*.conf"))):
+                    with open(conf, errors="replace") as f:
+                        parse_unit_text(f.read(), self.data)
+
+    @property
+    def exists(self):
+        return self.path is not None
+
+    @property
+    def kind(self):
+        return os.path.splitext(self.name)[1][1:]
+
+    def get(self, section, key, default=None):
+        v = self.data.get(section, {}).get(key)
+        return v[-1] if v else default
+
+    def getall(self, section, key):
+        return list(self.data.get(section, {}).get(key, []))
+
+    def getwords(self, section, key):
+        out = []
+        for v in self.getall(section, key):
+            out.extend(v.split())
+        return out
+
+    # --- enablement -------------------------------------------------------
+    def install_targets(self):
+        t = []
+        for k, suffix in (("WantedBy", ".wants"), ("RequiredBy", ".requires")):
+            for w in self.getwords("Install", k):
+                t.append(w + suffix)
+        return t
+
+    def wants_links(self, bases=None):
+        if bases is None:
+            bases = [self.root + ("/etc/systemd/user" if self.user else "/etc/systemd/system")]
+            if self.user and USER_MODE and not self.root:
+                bases.insert(0, user_config_unit_dir())
+        out = []
+        for base in bases:
+            for kind in ("*.wants", "*.requires"):
+                out += glob.glob(os.path.join(glob.escape(base), kind, glob.escape(self.name)))
+        return out
+
+    def file_state(self):
+        if self.masked:
+            return "masked"
+        if not self.exists:
+            return ""
+        if self.wants_links():
+            return "enabled"
+        if not self.install_targets():
+            return "static"
+        return "disabled"
+
+
+def unit_type_default(unit):
+    if unit.kind == "service":
+        t = unit.get("Service", "Type")
+        if t:
+            return t
+        return "simple" if unit.get("Service", "ExecStart") else "oneshot"
+    if unit.kind == "mount":
+        return unit.get("Mount", "Type", "")
+    return ""
+
+
+def all_unit_files(root="", user=False, pattern="*"):
+    seen = {}
+    for d in [root + d for d in (USER_UNIT_DIRS if user else SYSTEM_UNIT_DIRS)]:
+        try:
+            for n in os.listdir(d):
+                if n in seen or not fnmatch.fnmatchcase(n, pattern):
+                    continue
+                p = os.path.join(d, n)
+                if os.path.isfile(p) or (os.path.islink(p) and os.readlink(p) == "/dev/null"):
+                    if "." in n and not n.endswith(".d"):
+                        seen[n] = p
+        except OSError:
+            pass
+    return sorted(seen)
+
+
+# --------------------------------------------------------------------------
+# runtime state
+
+
+def state_path(name):
+    return os.path.join(STATE_DIR, name + ".json")
+
+
+def read_state(name):
+    try:
+        with open(state_path(name)) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def write_state(name, **kw):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    st = read_state(name)
+    st.update(kw)
+    tmp = state_path(name) + ".tmp%d" % os.getpid()
+    with open(tmp, "w") as f:
+        json.dump(st, f)
+    os.rename(tmp, state_path(name))
+    return st
+
+
+class UnitLock:
+    def __init__(self, name):
+        os.makedirs(STATE_DIR, exist_ok=True)
+        self.f = open(os.path.join(STATE_DIR, name + ".lock"), "w")
+
+    def __enter__(self):
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *a):
+        fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
+
+
+def pid_alive(pid):
+    if not pid:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+def mountinfo():
+    res = {}
+    try:
+        with open("/proc/self/mountinfo") as f:
+            for line in f:
+                parts = line.split()
+                mp = parts[4].encode().decode("unicode_escape")
+                sep = parts.index("-")
+                res[mp] = (parts[sep + 2], parts[sep + 1])
+    except OSError:
+        pass
+    return res
+
+
+def cg_path(name):
+    if not CG_BASE:
+        return "/nonexistent/snapd-compat-cgroup"
+    return os.path.join(CG_BASE, name)
+
+
+def cg_procs(name):
+    try:
+        with open(os.path.join(cg_path(name), "cgroup.procs")) as f:
+            return [int(x) for x in f.read().split()]
+    except OSError:
+        return []
+
+
+def cg_read(name, fname):
+    try:
+        with open(os.path.join(cg_path(name), fname)) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def cgroup_v2():
+    return os.path.exists(os.path.join(CG_ROOT, "cgroup.controllers"))
+
+
+def cg_setup_base():
+    if not CG_BASE or not cgroup_v2():
+        return False
+    try:
+        os.makedirs(CG_BASE, exist_ok=True)
+        sup = os.path.join(CG_BASE, "supervisor")
+        os.makedirs(sup, exist_ok=True)
+        with open(os.path.join(CG_ROOT, "cgroup.subtree_control")) as f:
+            have = f.read().split()
+        with open(os.path.join(CG_ROOT, "cgroup.controllers")) as f:
+            avail = f.read().split()
+        for c in ("memory", "pids", "cpu"):
+            if c in avail:
+                for target in (CG_ROOT, CG_BASE):
+                    try:
+                        with open(os.path.join(target, "cgroup.subtree_control"), "w") as f:
+                            f.write("+" + c)
+                    except OSError:
+                        pass
+        return True
+    except OSError:
+        return False
+
+
+def active_state(unit):
+    """returns (ActiveState, SubState)"""
+    name = unit.name
+    if host_unit(name):
+        if init_ctl("status", host_unit(name)) == 0:
+            return "active", "running"
+        return "inactive", "dead"
+    if unit.kind == "mount":
+        where = unit.get("Mount", "Where")
+        if where and where in mountinfo():
+            return "active", "mounted"
+        return "inactive", "dead"
+    if unit.kind == "service":
+        st = read_state(name)
+        s = st.get("state", "inactive")
+        if s in ("active", "activating", "deactivating", "reloading"):
+            if not pid_alive(st.get("supervisor")):
+                # supervisor vanished (reboot of /run is impossible, so it crashed)
+                return ("failed", "failed") if s != "deactivating" else ("inactive", "dead")
+            return s, st.get("sub", "running")
+        if s == "failed":
+            return "failed", "failed"
+        return "inactive", "dead"
+    if unit.kind in ("timer", "socket", "target", "path", "slice", "scope"):
+        st = read_state(name)
+        s = st.get("state", "inactive")
+        if s == "active" and unit.kind == "timer" and not pid_alive(st.get("supervisor")):
+            return "failed", "failed"
+        if s == "active":
+            return "active", {"timer": "waiting", "socket": "listening"}.get(unit.kind, "active")
+        return "inactive", "dead"
+    return "inactive", "dead"
+
+
+# --------------------------------------------------------------------------
+# exec line handling
+
+
+def parse_exec(line):
+    """systemd Exec*= line -> (argv, ignore_failure)"""
+    ignore = False
+    while line and line[0] in "-@:+!":
+        if line[0] == "-":
+            ignore = True
+        line = line[1:]
+    argv = shlex.split(line)
+    return argv, ignore
+
+
+def passthrough_env():
+    env = {"PATH": DEFAULT_PATH}
+    keys = ("LANG", "SNAPD_DEBUG") + (USER_ENV_PASS if USER_MODE else ())
+    for k in keys:
+        if k in os.environ:
+            env[k] = os.environ[k]
+    if USER_MODE:
+        env["SNAPD_COMPAT_USER"] = "1"
+    return env
+
+
+def load_env(unit):
+    env = {"PATH": DEFAULT_PATH, "LANG": os.environ.get("LANG", "C.UTF-8")}
+    if USER_MODE:
+        for k in USER_ENV_PASS:
+            if k in os.environ:
+                env[k] = os.environ[k]
+        env.setdefault("HOME", user_home())
+    try:
+        with open("/etc/locale.conf") as f:
+            for l in f:
+                if l.startswith("LANG="):
+                    env["LANG"] = l.strip().split("=", 1)[1].strip('"')
+    except OSError:
+        pass
+    for ef in unit.getall("Service", "EnvironmentFile"):
+        optional = ef.startswith("-")
+        ef = ef.lstrip("-")
+        try:
+            with open(ef) as f:
+                for l in f:
+                    l = l.strip()
+                    if not l or l[0] in "#;" or "=" not in l:
+                        continue
+                    k, v = l.split("=", 1)
+                    v = v.strip()
+                    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                        v = v[1:-1]
+                    env[k.strip()] = v
+        except OSError:
+            if not optional:
+                raise
+    for e in unit.getall("Service", "Environment"):
+        for kv in shlex.split(e):
+            if "=" in kv:
+                k, v = kv.split("=", 1)
+                env[k] = v
+    return env
+
+
+def parse_seconds(v, default):
+    if v is None:
+        return default
+    v = v.strip()
+    if v in ("infinity",):
+        return None
+    total = 0.0
+    m = re.findall(r"([\d.]+)\s*(us|ms|s|sec|m|min|h|hr|d)?", v)
+    if not m:
+        return default
+    for num, u in m:
+        n = float(num)
+        total += n * {"us": 1e-6, "ms": 1e-3, "": 1, "s": 1, "sec": 1, "m": 60,
+                      "min": 60, "h": 3600, "hr": 3600, "d": 86400}[u or ""]
+    return total
+
+
+def signum(name, default=signal.SIGTERM):
+    if not name:
+        return default
+    name = name.upper()
+    if name.isdigit():
+        return int(name)
+    if not name.startswith("SIG"):
+        name = "SIG" + name
+    return getattr(signal, name, default)
+
+
+# --------------------------------------------------------------------------
+# logging
+
+
+class LogWriter:
+    def __init__(self, unit):
+        self.name = unit.name
+        self.ident = unit.get("Service", "SyslogIdentifier") or unit.name.rsplit(".", 1)[0]
+        os.makedirs(LOG_DIR, exist_ok=True)
+        self.path = os.path.join(LOG_DIR, unit.name + ".jsonl")
+
+    def write(self, msg, pid=None, ident=None):
+        rec = {"__REALTIME_TIMESTAMP": str(now_us()), "MESSAGE": msg,
+               "SYSLOG_IDENTIFIER": ident or self.ident,
+               "_SYSTEMD_UNIT": self.name}
+        if pid:
+            rec["_PID"] = str(pid)
+        try:
+            if os.path.exists(self.path) and os.path.getsize(self.path) > LOG_MAX:
+                os.replace(self.path, self.path + ".1")
+            with open(self.path, "a") as f:
+                f.write(json.dumps(rec) + "\n")
+        except OSError:
+            pass
+
+    def system(self, msg):
+        self.write(msg, pid=os.getpid(), ident="snapd-compat")
+
+
+# --------------------------------------------------------------------------
+# service supervisor (runs detached, one per active service)
+
+
+class Supervisor:
+    def __init__(self, name):
+        self.unit = Unit(name)
+        self.name = name
+        self.log = LogWriter(self.unit)
+        self.stop_requested = False
+        self.reload_requested = False
+        self.main = None
+        self.pgid = None  # process group of the main process (fallback without cgroups)
+        self.pipes = {}
+        self.has_cg = bool(CG_BASE) and cgroup_v2() and os.path.isdir(CG_BASE)
+
+    # --- process helpers ----------------------------------------------------
+    def spawn(self, argv, env, extra_env=None, in_cgroup=True):
+        rfd, wfd = os.pipe()
+        cgdir = cg_path(self.name) if (self.has_cg and in_cgroup) else None
+        if cgdir:
+            os.makedirs(cgdir, exist_ok=True)
+        e = dict(env)
+        e.update(extra_env or {})
+        wd = self.unit.get("Service", "WorkingDirectory")
+        if wd:
+            wd = wd.lstrip("-")
+        oom = self.unit.get("Service", "OOMScoreAdjust")
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.setsid()
+                if cgdir:
+                    with open(os.path.join(cgdir, "cgroup.procs"), "w") as f:
+                        f.write(str(os.getpid()))
+                if oom:
+                    try:
+                        with open("/proc/self/oom_score_adj", "w") as f:
+                            f.write(oom)
+                    except OSError:
+                        pass
+                devnull = os.open("/dev/null", os.O_RDONLY)
+                os.dup2(devnull, 0)
+                os.dup2(wfd, 1)
+                os.dup2(wfd, 2)
+                os.closerange(3, 65536)
+                for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGCHLD, signal.SIGPIPE):
+                    signal.signal(s, signal.SIG_DFL)
+                signal.pthread_sigmask(signal.SIG_SETMASK, [])
+                try:
+                    os.chdir(wd or (e.get("HOME", "/") if USER_MODE else "/"))
+                except OSError:
+                    os.chdir("/")
+                os.execvpe(argv[0], argv, e)
+            except BaseException as ex:  # noqa
+                try:
+                    os.write(2, ("snapd-compat: cannot exec %r: %s\n" % (argv, ex)).encode())
+                finally:
+                    os._exit(127)
+        os.close(wfd)
+        os.set_blocking(rfd, False)
+        self.pipes[rfd] = [pid, b""]
+        return pid
+
+    def pump(self, timeout):
+        if not self.pipes:
+            time.sleep(timeout)
+            return
+        try:
+            r, _, _ = select.select(list(self.pipes), [], [], timeout)
+        except InterruptedError:
+            return
+        for fd in r:
+            try:
+                data = os.read(fd, 65536)
+            except BlockingIOError:
+                continue
+            except OSError:
+                data = b""
+            pid, buf = self.pipes[fd]
+            if not data:
+                if buf:
+                    self.log.write(buf.decode(errors="replace"), pid)
+                os.close(fd)
+                del self.pipes[fd]
+                continue
+            buf += data
+            *lines, buf = buf.split(b"\n")
+            for l in lines:
+                self.log.write(l.decode(errors="replace"), pid)
+            self.pipes[fd][1] = buf
+
+    def reap(self):
+        """reap children, returns dict pid->status"""
+        out = {}
+        while True:
+            try:
+                pid, status = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                break
+            if pid == 0:
+                break
+            out[pid] = status
+        return out
+
+    def run_sync(self, line, env, timeout=None):
+        argv, ignore = parse_exec(line)
+        if not argv:
+            return True
+        extra = {"MAINPID": str(self.main)} if self.main else {}
+        pid = self.spawn(argv, env, extra)
+        deadline = time.time() + timeout if timeout else None
+        while True:
+            self.pump(0.1)
+            done = self.reap()
+            for p, st in done.items():
+                self.on_reaped(p, st)
+            if pid in done:
+                ok = os.waitstatus_to_exitcode(done[pid]) == 0
+                return ok or ignore
+            if pid in self.reaped:
+                ok = os.waitstatus_to_exitcode(self.reaped.pop(pid)) == 0
+                return ok or ignore
+            if deadline and time.time() > deadline:
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                deadline = None
+
+    def on_reaped(self, pid, status):
+        self.reaped[pid] = status
+
+    def kill_cgroup(self, sig, main_only=False):
+        if not main_only and not self.has_cg and self.pgid:
+            try:
+                os.killpg(self.pgid, sig)
+            except OSError:
+                pass
+            if self.main:
+                try:
+                    os.kill(self.main, sig)
+                except OSError:
+                    pass
+            return
+        pids = [self.main] if main_only else (cg_procs(self.name) if self.has_cg else [self.main])
+        for p in pids:
+            if p:
+                try:
+                    os.kill(p, sig)
+                except OSError:
+                    pass
+
+    def cg_empty(self):
+        if self.has_cg:
+            return not cg_procs(self.name)
+        if self.main and pid_alive(self.main):
+            return False
+        if self.pgid:
+            try:
+                os.killpg(self.pgid, 0)
+                return False
+            except OSError:
+                pass
+        return True
+
+    # --- main loop ----------------------------------------------------------
+    def state(self, s, sub=None, **kw):
+        extra = dict(kw)
+        if s in ("inactive", "failed"):
+            extra["inactive_enter"] = time.time()
+            extra["main"] = None
+        if s == "active":
+            extra["active_enter"] = time.time()
+        write_state(self.name, state=s, sub=sub or s, supervisor=os.getpid(), **extra)
+
+    def run(self):
+        self.reaped = {}
+        signal.signal(signal.SIGTERM, self._sigterm)
+        signal.signal(signal.SIGHUP, self._sighup)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGCHLD, lambda *a: None)
+        u = self.unit
+        try:
+            env = load_env(u)
+        except OSError as e:
+            self.log.system("cannot load environment: %s" % e)
+            self.state("failed")
+            return 1
+        stype = unit_type_default(u)
+        restart = u.get("Service", "Restart", "no")
+        restart_sec = parse_seconds(u.get("Service", "RestartSec"), 0.1) or 0.1
+        stop_timeout = parse_seconds(u.get("Service", "TimeoutStopSec"), 90)
+        start_timeout = parse_seconds(u.get("Service", "TimeoutStartSec"), 90)
+        kill_mode = u.get("Service", "KillMode", "control-group")
+        kill_sig = signum(u.get("Service", "KillSignal"))
+        remain = u.get("Service", "RemainAfterExit", "no") in ("yes", "true", "1", "on")
+        success_codes = {0}
+        success_sigs = {signal.SIGHUP, signal.SIGINT, signal.SIGTERM, signal.SIGPIPE}
+        for w in u.getwords("Service", "SuccessExitStatus"):
+            if w.isdigit():
+                success_codes.add(int(w))
+            else:
+                success_sigs.add(signum(w))
+        starts = []
+
+        while True:
+            self.state("activating", "start")
+            self.log.system("Starting %s..." % (u.get("Unit", "Description") or self.name))
+            ok = True
+            for pre in u.getall("Service", "ExecStartPre"):
+                if not self.run_sync(pre, env, start_timeout):
+                    ok = False
+                    break
+            result = "success"
+            if ok:
+                execs = u.getall("Service", "ExecStart")
+                if stype == "oneshot":
+                    for ex in execs:
+                        if self.stop_requested:
+                            break
+                        if not self.run_sync(ex, env, None):
+                            ok = False
+                            result = "exit-code"
+                            break
+                    if ok:
+                        for post in u.getall("Service", "ExecStartPost"):
+                            self.run_sync(post, env, start_timeout)
+                    if ok and remain and not self.stop_requested:
+                        self.state("active", "exited")
+                        self.log.system("Finished %s." % self.name)
+                        while not self.stop_requested:
+                            self.pump(1)
+                            self.reap()
+                        for stop in u.getall("Service", "ExecStop"):
+                            self.run_sync(stop, env, stop_timeout)
+                    exit_info = None
+                else:
+                    argv, _ = parse_exec(execs[0]) if execs else ([], False)
+                    if not argv:
+                        self.log.system("service has no ExecStart=")
+                        self.state("failed")
+                        return 1
+                    self.main = self.spawn(argv, env)
+                    self.pgid = self.main  # spawn() does setsid()
+                    if stype == "forking":
+                        # wait for the starter process to exit, then track the cgroup
+                        while self.main not in self.reaped:
+                            self.pump(0.1)
+                            for p, st in self.reap().items():
+                                self.on_reaped(p, st)
+                        code = os.waitstatus_to_exitcode(self.reaped.pop(self.main))
+                        self.main = None
+                        pidfile = u.get("Service", "PIDFile")
+                        if pidfile:
+                            for _ in range(50):
+                                try:
+                                    with open(pidfile) as f:
+                                        self.main = int(f.read().strip())
+                                    break
+                                except (OSError, ValueError):
+                                    time.sleep(0.1)
+                        if code != 0:
+                            ok = False
+                            result = "exit-code"
+                    if ok:
+                        write_state(self.name, main=self.main)
+                        for post in u.getall("Service", "ExecStartPost"):
+                            self.run_sync(post, env, start_timeout)
+                        self.state("active", "running", main=self.main)
+                        self.log.system("Started %s." % self.name)
+                    exit_info = None
+                    # wait for main process (or cgroup for forking) to go away
+                    while ok:
+                        if self.reload_requested:
+                            self.reload_requested = False
+                            write_state(self.name, state="reloading")
+                            for rl in u.getall("Service", "ExecReload"):
+                                self.run_sync(rl, env, start_timeout)
+                            write_state(self.name, state="active")
+                        if self.stop_requested:
+                            break
+                        self.pump(0.5)
+                        for p, st in self.reap().items():
+                            self.on_reaped(p, st)
+                        if self.main and self.main in self.reaped:
+                            exit_info = self.reaped.pop(self.main)
+                            break
+                        if stype == "forking" and not self.main and self.cg_empty():
+                            break
+                    if exit_info is not None and not self.stop_requested:
+                        code = os.waitstatus_to_exitcode(exit_info)
+                        if code < 0:
+                            result = "signal" if -code not in success_sigs else "success"
+                            self.log.system("Main process exited, signal=%s" % signal.Signals(-code).name)
+                        elif code not in success_codes:
+                            result = "exit-code"
+                            self.log.system("Main process exited, code=exited, status=%d" % code)
+                        else:
+                            self.log.system("Main process exited, status=0")
+                    # stop sequence
+                    self.state("deactivating", "stop")
+                    if self.stop_requested or exit_info is None:
+                        for stop in u.getall("Service", "ExecStop"):
+                            self.run_sync(stop, env, stop_timeout)
+            # kill whatever remains
+            if not self.cg_empty() and kill_mode != "none":
+                self.kill_cgroup(kill_sig, main_only=(kill_mode == "process"))
+                if kill_sig != signal.SIGKILL:
+                    self.kill_cgroup(signal.SIGCONT, main_only=(kill_mode == "process"))
+                deadline = time.time() + (stop_timeout if stop_timeout is not None else 1e9)
+                while not self.cg_empty() and time.time() < deadline:
+                    self.pump(0.2)
+                    for p, st in self.reap().items():
+                        self.on_reaped(p, st)
+                if not self.cg_empty() and kill_mode != "process":
+                    self.log.system("State 'stop-sigterm' timed out. Killing.")
+                    self.kill_cgroup(signal.SIGKILL)
+                    for _ in range(50):
+                        if self.cg_empty():
+                            break
+                        time.sleep(0.1)
+            for post in u.getall("Service", "ExecStopPost"):
+                self.run_sync(post, env, stop_timeout)
+            while self.pipes:
+                self.pump(0.1)
+            self.reap()
+            self.main = None
+            if not ok and result == "success":
+                result = "exit-code"
+            if self.stop_requested:
+                self.log.system("Stopped %s." % self.name)
+                self.state("inactive", "dead", result=result)
+                break
+            want_restart = (
+                restart == "always" or
+                (restart == "on-success" and result == "success") or
+                (restart == "on-failure" and result != "success") or
+                (restart in ("on-abnormal", "on-abort") and result == "signal"))
+            if stype == "oneshot" and not remain:
+                want_restart = want_restart and result != "success"
+            if not want_restart:
+                if result == "success":
+                    self.state("inactive", "dead", result=result)
+                else:
+                    self.log.system("%s: Failed with result '%s'." % (self.name, result))
+                    self.state("failed", "failed", result=result)
+                break
+            starts = [t for t in starts if t > time.time() - 10] + [time.time()]
+            if len(starts) > 5:
+                self.log.system("Start request repeated too quickly.")
+                self.state("failed", "failed", result="start-limit-hit")
+                break
+            self.state("activating", "auto-restart")
+            end = time.time() + restart_sec
+            while time.time() < end and not self.stop_requested:
+                self.pump(min(0.2, max(0.0, end - time.time())))
+            if self.stop_requested:
+                self.state("inactive", "dead", result=result)
+                break
+        if self.has_cg:
+            try:
+                os.rmdir(cg_path(self.name))
+            except OSError:
+                pass
+        return 0
+
+    def _sigterm(self, *a):
+        self.stop_requested = True
+
+    def _sighup(self, *a):
+        self.reload_requested = True
+
+
+# --------------------------------------------------------------------------
+# timers (OnCalendar / OnBootSec / OnUnitActiveSec), minute resolution
+
+DOW = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+
+
+def _expand(field, lo, hi, names=None):
+    vals = set()
+    for part in field.split(","):
+        step = 1
+        if "/" in part:
+            part, s = part.split("/", 1)
+            step = int(s)
+        if part == "*":
+            a, b = lo, hi
+        elif ".." in part or (names and "-" in part):
+            a, b = re.split(r"\.\.|-", part, 1)
+            a = names.index(a[:3].lower()) if names else int(a)
+            b = names.index(b[:3].lower()) if names else int(b)
+        else:
+            a = names.index(part[:3].lower()) if names else int(float(part))
+            b = hi if "/" in field else a
+        vals.update(range(a, b + 1, step))
+    return vals
+
+
+def parse_calendar(spec):
+    spec = spec.strip()
+    shorthands = {"minutely": "*-*-* *:*:00", "hourly": "*-*-* *:00:00",
+                  "daily": "*-*-* 00:00:00", "weekly": "Mon *-*-* 00:00:00",
+                  "monthly": "*-*-01 00:00:00", "yearly": "*-01-01 00:00:00",
+                  "annually": "*-01-01 00:00:00"}
+    spec = shorthands.get(spec.lower(), spec)
+    toks = spec.split()
+    dows = set(range(7))
+    date = "*-*-*"
+    tm = "00:00:00"
+    for t in toks:
+        if re.match(r"^[A-Za-z]", t):
+            dows = _expand(t, 0, 6, DOW)
+        elif ":" in t:
+            tm = t
+        elif "-" in t:
+            date = t
+    dparts = date.split("-")
+    if len(dparts) == 2:
+        dparts = ["*"] + dparts
+    years = None if dparts[0] == "*" else _expand(dparts[0], 1970, 2200)
+    months = _expand(dparts[1], 1, 12)
+    days = _expand(dparts[2], 1, 31)
+    tparts = tm.split(":")
+    if len(tparts) == 2:
+        tparts.append("00")
+    hours = _expand(tparts[0], 0, 23)
+    mins = _expand(tparts[1], 0, 59)
+    return dict(dows=dows, years=years, months=months, days=days, hours=hours, mins=mins)
+
+
+def calendar_next(cals, after):
+    t = int(after // 60 + 1) * 60
+    for _ in range(60 * 24 * 400):
+        lt = time.localtime(t)
+        for c in cals:
+            if (lt.tm_wday in c["dows"] and (c["years"] is None or lt.tm_year in c["years"]) and
+                    lt.tm_mon in c["months"] and lt.tm_mday in c["days"] and
+                    lt.tm_hour in c["hours"] and lt.tm_min in c["mins"]):
+                return t
+        t += 60
+    return None
+
+
+def run_timer(name):
+    unit = Unit(name)
+    target = unit.get("Timer", "Unit") or name[:-len(".timer")] + ".service"
+    cals = []
+    for spec in unit.getall("Timer", "OnCalendar"):
+        try:
+            cals.append(parse_calendar(spec))
+        except (ValueError, IndexError):
+            LogWriter(unit).system("unsupported OnCalendar=%s" % spec)
+    on_active = parse_seconds(unit.get("Timer", "OnUnitActiveSec"), None)
+    on_boot = parse_seconds(unit.get("Timer", "OnBootSec") or unit.get("Timer", "OnStartupSec") or unit.get("Timer", "OnActiveSec"), None)
+    rnd = parse_seconds(unit.get("Timer", "RandomizedDelaySec"), 0) or 0
+    stop = [False]
+    signal.signal(signal.SIGTERM, lambda *a: stop.__setitem__(0, True))
+    write_state(name, state="active", supervisor=os.getpid())
+    start = time.time()
+    last = None
+    while not stop[0]:
+        cands = []
+        if cals:
+            n = calendar_next(cals, time.time())
+            if n:
+                cands.append(n)
+        if on_boot is not None and last is None:
+            cands.append(start + on_boot)
+        if on_active is not None and last is not None:
+            cands.append(last + on_active)
+        if not cands:
+            break
+        nxt = min(cands) + (int.from_bytes(os.urandom(4), "little") % int(rnd) if rnd >= 1 else 0)
+        write_state(name, next_elapse=nxt)
+        while time.time() < nxt and not stop[0]:
+            time.sleep(min(30, max(0.05, nxt - time.time())))
+        if stop[0]:
+            break
+        last = time.time()
+        write_state(name, last_trigger=last)
+        env = passthrough_env()
+        env["SNAPD_COMPAT_AS"] = "systemctl"
+        subprocess.call([sys.executable, "-I", os.path.realpath(sys.argv[0])] +
+                        (["--user"] if USER_MODE else []) + ["start", "--no-block", target],
+                        env=env)
+    write_state(name, state="inactive", inactive_enter=time.time())
+    return 0
+
+
+# --------------------------------------------------------------------------
+# systemctl
+
+
+def spawn_detached(args):
+    me = os.path.realpath(sys.argv[0])
+    env = passthrough_env()
+    env["SNAPD_COMPAT_AS"] = "systemctl"
+    pid = os.fork()
+    if pid == 0:
+        os.setsid()
+        if CG_BASE and cgroup_v2() and os.path.isdir(os.path.join(CG_BASE, "supervisor")):
+            try:
+                with open(os.path.join(CG_BASE, "supervisor", "cgroup.procs"), "w") as f:
+                    f.write(str(os.getpid()))
+            except OSError:
+                pass
+        if os.fork() == 0:
+            fd = os.open("/dev/null", os.O_RDWR)
+            for i in (0, 1, 2):
+                os.dup2(fd, i)
+            os.closerange(3, 65536)
+            os.execve(sys.executable, [sys.executable, "-I", me] + args, env)
+        os._exit(0)
+    os.waitpid(pid, 0)
+
+
+class Ctl:
+    def __init__(self, opts):
+        self.o = opts
+        self.root = opts.get("root", "")
+        self.user = opts.get("user", False)
+
+    def unit(self, name):
+        return Unit(normalize(name), self.root, self.user)
+
+    # --- enable/disable ---------------------------------------------------
+    def unit_base(self):
+        """where enable/mask write: like systemd, plain --user means ~/.config"""
+        if self.user and USER_MODE and not self.root:
+            return user_config_unit_dir()
+        return self.root + ("/etc/systemd/user" if self.user else "/etc/systemd/system")
+
+    def manages(self):
+        """True when this invocation can actually start/stop units"""
+        return not self.root and (not self.user or USER_MODE)
+
+    def enable(self, names):
+        base = self.unit_base()
+        rc = 0
+        for n in names:
+            u = self.unit(n)
+            if u.masked:
+                eprint("Failed to enable unit: Unit file %s is masked." % u.name)
+                rc = 1
+                continue
+            if not u.exists:
+                eprint("Failed to enable unit: Unit file %s does not exist." % u.name)
+                rc = 1
+                continue
+            targets = u.install_targets()
+            if not targets:
+                eprint("The unit files have no installation config (WantedBy=, RequiredBy=, ...).")
+            for t in targets:
+                d = os.path.join(base, t)
+                os.makedirs(d, exist_ok=True)
+                link = os.path.join(d, u.name)
+                dest = u.path[len(self.root):] if self.root else u.path
+                if os.path.lexists(link):
+                    os.unlink(link)
+                os.symlink(dest, link)
+                if not self.o.get("quiet"):
+                    eprint("Created symlink %s → %s." % (link, dest))
+            if self.o.get("now") and self.manages():
+                rc |= self.start([u.name])
+        return rc
+
+    def disable(self, names):
+        rc = 0
+        for n in names:
+            u = self.unit(n)
+            # like systemd: only the directory this scope writes to (for plain
+            # --user that is ~/.config, never the --global links in /etc)
+            for link in u.wants_links([self.unit_base()]):
+                os.unlink(link)
+                if not self.o.get("quiet"):
+                    eprint("Removed '%s'." % link)
+            if self.o.get("now") and self.manages():
+                rc |= self.stop([u.name])
+        return rc
+
+    def mask(self, names):
+        base = self.unit_base()
+        for n in names:
+            p = os.path.join(base, normalize(n))
+            if os.path.lexists(p):
+                if os.path.islink(p) and os.readlink(p) == "/dev/null":
+                    continue
+                eprint("Failed to mask unit: File %s already exists." % p)
+                return 1
+            os.makedirs(base, exist_ok=True)
+            os.symlink("/dev/null", p)
+        return 0
+
+    def unmask(self, names):
+        base = self.unit_base()
+        for n in names:
+            p = os.path.join(base, normalize(n))
+            if os.path.islink(p) and os.readlink(p) == "/dev/null":
+                os.unlink(p)
+        return 0
+
+    def is_enabled(self, names):
+        any_enabled = False
+        out = []
+        for n in names:
+            u = self.unit(n)
+            s = u.file_state()
+            if not s:
+                eprint("Failed to get unit file state for %s: No such file or directory" % u.name)
+                return 1
+            out.append(s)
+            if s in ("enabled", "static", "alias", "indirect"):
+                any_enabled = True
+        if not self.o.get("quiet"):
+            print("\n".join(out))
+        return 0 if any_enabled else 1
+
+    # --- lifecycle ----------------------------------------------------------
+    def start(self, names):
+        if not self.manages():
+            return 0  # --global/--root: nothing to run
+        rc = 0
+        for n in names:
+            rc |= self._start(self.unit(n), set())
+        return rc
+
+    def _start(self, u, seen):
+        if u.name in seen:
+            return 0
+        seen.add(u.name)
+        if host_unit(u.name):
+            init_ctl("start", host_unit(u.name), no_block=True)
+            return 0
+        if u.masked:
+            eprint("Failed to start %s: Unit %s is masked." % (u.name, u.name))
+            return 1
+        if not u.exists:
+            if u.kind == "target":
+                return 0
+            eprint("Failed to start %s: Unit %s not found." % (u.name, u.name))
+            return 5
+        for dep in u.getwords("Unit", "Requires") + u.getwords("Unit", "BindsTo"):
+            r = self._start(self.unit(dep), seen)
+            if r:
+                eprint("Dependency failed for %s." % u.name)
+                return 1
+        for dep in u.getwords("Unit", "Wants"):
+            self._start(self.unit(dep), seen)
+        with UnitLock(u.name):
+            k = u.kind
+            if k == "mount":
+                return self._start_mount(u)
+            if k == "service":
+                return self._start_service(u)
+            if k == "timer":
+                if active_state(u)[0] != "active":
+                    spawn_detached(["__timer", u.name])
+                    self._wait(u, lambda s: s in ("active", "failed"), 10)
+                return 0
+            if k == "socket":
+                LogWriter(u).system("socket activation is not supported by snapd-compat; "
+                                    "%s marked active without listening" % u.name)
+                write_state(u.name, state="active")
+                return 0
+            write_state(u.name, state="active")
+            return 0
+
+    def _start_mount(self, u):
+        what = u.get("Mount", "What")
+        where = u.get("Mount", "Where")
+        fstype = u.get("Mount", "Type", "auto")
+        options = u.get("Mount", "Options", "")
+        if not what or not where:
+            eprint("%s: What= or Where= missing" % u.name)
+            return 1
+        if where in mountinfo():
+            return 0
+        os.makedirs(where, exist_ok=True)
+        opts = [o for o in options.split(",") if o and not o.startswith("x-")]
+        args = ["mount"]
+        if fstype and fstype not in ("none", "auto"):
+            args += ["-t", fstype]
+        if opts:
+            args += ["-o", ",".join(opts)]
+        args += [what, where]
+        if fstype == "squashfs" and os.path.isfile(what):
+            subprocess.call(["modprobe", "-q", "squashfs"], stderr=subprocess.DEVNULL)
+            subprocess.call(["modprobe", "-q", "loop"], stderr=subprocess.DEVNULL)
+        r = subprocess.run(args, capture_output=True, text=True)
+        if r.returncode != 0:
+            eprint("Job for %s failed: %s" % (u.name, (r.stderr or r.stdout).strip()))
+            return 1
+        return 0
+
+    def _start_service(self, u):
+        s, _ = active_state(u)
+        if s in ("active", "activating", "reloading"):
+            return 0
+        cg_setup_base()
+        write_state(u.name, state="activating", sub="start", supervisor=None, main=None)
+        spawn_detached(["__supervise", u.name])
+        stype = unit_type_default(u)
+        if self.o.get("no_block"):
+            return 0
+        # wait for the start job to complete
+        timeout = parse_seconds(u.get("Service", "TimeoutStartSec"), 90) or 90
+        if stype == "oneshot":
+            timeout = None
+        res = self._wait(u, lambda st: st in ("active", "failed", "inactive"), timeout,
+                         skip_initial_activating=True)
+        if res == "failed":
+            eprint("Job for %s failed because the control process exited with error code." % u.name)
+            eprint("See \"journalctl -xeu %s\" for details." % u.name)
+            return 1
+        if res is None:
+            eprint("Job for %s timed out." % u.name)
+            return 1
+        return 0
+
+    def _wait(self, u, pred, timeout, skip_initial_activating=False):
+        deadline = time.time() + timeout if timeout else None
+        while True:
+            st = read_state(u.name)
+            s = st.get("state", "inactive")
+            if s not in ("activating",) or not skip_initial_activating:
+                a, _ = active_state(u)
+                if pred(a):
+                    return a
+            elif st.get("supervisor") and not pid_alive(st["supervisor"]):
+                return "failed"
+            if deadline and time.time() > deadline:
+                return None
+            time.sleep(0.05)
+
+    def stop(self, names):
+        if not self.manages():
+            return 0
+        rc = 0
+        pending = []
+        for n in names:
+            u = self.unit(n)
+            if host_unit(u.name):
+                init_ctl("stop", host_unit(u.name), no_block=self.o.get("no_block"))
+                continue
+            with UnitLock(u.name):
+                k = u.kind
+                if k == "mount":
+                    where = u.get("Mount", "Where")
+                    if where and where in mountinfo():
+                        r = subprocess.run(["umount", "-d", "-l", where], capture_output=True, text=True)
+                        if r.returncode != 0:
+                            eprint("Failed to stop %s: %s" % (u.name, r.stderr.strip()))
+                            rc = 1
+                elif k in ("service", "timer"):
+                    st = read_state(u.name)
+                    sup = st.get("supervisor")
+                    if pid_alive(sup):
+                        os.kill(sup, signal.SIGTERM)
+                        pending.append(u)
+                    elif st.get("state") not in (None, "inactive"):
+                        write_state(u.name, state="inactive", inactive_enter=time.time())
+                else:
+                    if read_state(u.name).get("state") == "active":
+                        write_state(u.name, state="inactive", inactive_enter=time.time())
+        if not self.o.get("no_block"):
+            for u in pending:
+                t = parse_seconds(u.get("Service", "TimeoutStopSec"), 90)
+                self._wait(u, lambda s: s in ("inactive", "failed"), (t or 90) * 2 + 5)
+        return rc
+
+    def restart(self, names):
+        if not self.manages():
+            return 0
+        rc = self.stop(names)
+        return rc | self.start(names)
+
+    def try_restart(self, names):
+        act = [n for n in names if active_state(self.unit(n))[0] == "active"]
+        return self.restart(act) if act else 0
+
+    def reload(self, names, fallback_restart=False):
+        if not self.manages():
+            return 0
+        rc = 0
+        for n in names:
+            u = self.unit(n)
+            active = active_state(u)[0] == "active"
+            if u.kind == "service" and active and u.getall("Service", "ExecReload"):
+                sup = read_state(u.name).get("supervisor")
+                os.kill(sup, signal.SIGHUP)
+                time.sleep(0.1)
+                self._wait(u, lambda s: s == "active", 60)
+            elif fallback_restart:
+                rc |= self.restart([n]) if active or u.kind != "service" else self.start([n])
+            else:
+                eprint("Failed to reload %s: Job type reload is not applicable for unit %s." % (u.name, u.name))
+                rc = 1
+        return rc
+
+    def kill(self, names):
+        sig = signum(self.o.get("signal"))
+        who = self.o.get("kill_who", "all")
+        for n in names:
+            u = self.unit(n)
+            st = read_state(u.name)
+            pids = []
+            if who in ("main", "main-and-control") or not cgroup_v2() or not CG_BASE:
+                pids = [st.get("main")]
+                if who == "all" and st.get("main") and not CG_BASE:
+                    try:
+                        os.killpg(st["main"], sig)
+                    except OSError:
+                        pass
+            else:
+                pids = cg_procs(u.name)
+            for p in pids:
+                if p:
+                    try:
+                        os.kill(p, sig)
+                    except OSError:
+                        pass
+        return 0
+
+    def is_active(self, names):
+        rc = 3
+        out = []
+        for n in names:
+            a, _ = active_state(self.unit(n)) if self.manages() else ("inactive", "dead")
+            out.append(a)
+            if a in ("active", "reloading"):
+                rc = 0
+        if not self.o.get("quiet"):
+            print("\n".join(out))
+        return rc
+
+    def is_failed(self, names):
+        rc = 1
+        out = []
+        for n in names:
+            a, _ = active_state(self.unit(n))
+            out.append(a)
+            if a == "failed":
+                rc = 0
+        if not self.o.get("quiet"):
+            print("\n".join(out))
+        return rc
+
+    def reset_failed(self, names):
+        for n in names or [os.path.basename(p)[:-5] for p in glob.glob(STATE_DIR + "/*.json")]:
+            n = normalize(n)
+            if read_state(n).get("state") == "failed":
+                write_state(n, state="inactive")
+        return 0
+
+    # --- introspection --------------------------------------------------------
+    def props(self, u):
+        a, sub = active_state(u) if self.manages() else ("inactive", "dead")
+        st = read_state(u.name)
+        p = {
+            "Id": u.name,
+            "Names": u.name,
+            "Description": u.get("Unit", "Description") or u.name,
+            "LoadState": "masked" if u.masked else ("loaded" if u.exists else "not-found"),
+            "ActiveState": a,
+            "SubState": sub,
+            "UnitFileState": u.file_state(),
+            "FragmentPath": u.path or "",
+            "NeedDaemonReload": "no",
+            "Type": unit_type_default(u),
+            "MainPID": str(st.get("main") or 0) if a == "active" else "0",
+            "Result": st.get("result", "success"),
+            "CanReload": "yes" if u.getall("Service", "ExecReload") else "no",
+        }
+        if u.kind == "mount":
+            p["Where"] = u.get("Mount", "Where", "")
+            p["What"] = u.get("Mount", "What", "")
+            p["Options"] = u.get("Mount", "Options", "")
+        tasks = mem = "[not set]"
+        if u.kind == "service" and a in ("active", "activating", "deactivating", "reloading"):
+            c = cg_read(u.name, "pids.current")
+            if c is None:
+                procs = cg_procs(u.name)
+                c = str(len(procs)) if os.path.isdir(cg_path(u.name)) else None
+            tasks = c or "[not set]"
+            m = cg_read(u.name, "memory.current")
+            mem = m or "[not set]"
+        p["TasksCurrent"] = tasks
+        p["MemoryCurrent"] = mem
+        ie = st.get("inactive_enter")
+        p["InactiveEnterTimestamp"] = time.strftime("%a %Y-%m-%d %H:%M:%S %Z", time.localtime(ie)) if ie else ""
+        ae = st.get("active_enter")
+        p["ActiveEnterTimestamp"] = time.strftime("%a %Y-%m-%d %H:%M:%S %Z", time.localtime(ae)) if ae else ""
+        return p
+
+    def show(self, names):
+        wanted = self.o.get("property")
+        units = []
+        for n in names:
+            if any(c in n for c in "*?["):
+                units += all_unit_files(self.root, self.user, n)
+            else:
+                units.append(normalize(n))
+        if not names:
+            print("Version=%d" % SYSTEMD_VERSION)
+            print("SystemState=running")
+            return 0
+        blocks = []
+        for n in units:
+            p = self.props(self.unit(n))
+            lines = []
+            if wanted:
+                for k in wanted:
+                    if k in p:
+                        lines.append("%s=%s" % (k, p[k]))
+            else:
+                for k, v in p.items():
+                    lines.append("%s=%s" % (k, v))
+            if self.o.get("value"):
+                lines = [l.split("=", 1)[1] for l in lines]
+            blocks.append("\n".join(lines))
+        if blocks:
+            sys.stdout.write("\n\n".join(blocks) + "\n")
+        return 0
+
+    def status(self, names):
+        rc = 0
+        for n in names:
+            u = self.unit(n)
+            p = self.props(u)
+            print("● %s - %s" % (u.name, p["Description"]))
+            print("     Loaded: %s (%s; %s)" % (p["LoadState"], p["FragmentPath"], p["UnitFileState"] or "n/a"))
+            print("     Active: %s (%s)" % (p["ActiveState"], p["SubState"]))
+            if p["MainPID"] != "0":
+                print("   Main PID: %s" % p["MainPID"])
+            if u.kind == "service" and cgroup_v2():
+                procs = cg_procs(u.name)
+                if procs:
+                    print("     CGroup: %s" % cg_path(u.name))
+                    for pid in procs:
+                        try:
+                            with open("/proc/%d/cmdline" % pid, "rb") as f:
+                                cmd = f.read().replace(b"\0", b" ").decode(errors="replace").strip()
+                        except OSError:
+                            cmd = "?"
+                        print("             └─%d %s" % (pid, cmd))
+            print()
+            if p["ActiveState"] != "active":
+                rc = 3
+        return rc
+
+    def list_unit_files(self, patterns):
+        names = []
+        for pat in patterns or ["*"]:
+            names += all_unit_files(self.root, self.user, pat)
+        for n in sorted(set(names)):
+            u = self.unit(n)
+            print("%-60s %-10s %s" % (n, u.file_state() or "bad", "-"))
+        if not self.o.get("no_legend"):
+            print("\n%d unit files listed." % len(set(names)))
+        return 0
+
+    def list_units(self, patterns):
+        names = []
+        for pat in patterns or ["*"]:
+            names += all_unit_files(self.root, self.user, pat)
+        for n in sorted(set(names)):
+            u = self.unit(n)
+            a, sub = active_state(u)
+            if a == "inactive" and not self.o.get("all"):
+                continue
+            print("%-60s loaded %-8s %-8s %s" % (n, a, sub, u.get("Unit", "Description") or ""))
+        return 0
+
+    # --- boot integration (called from the init system) -------------------------
+    def boot(self, args):
+        """Start everything enabled under the usual boot targets.
+        `boot mounts` only does mount units, `boot services` the rest."""
+        which = args[0] if args else "all"
+        bases = [user_config_unit_dir(), "/etc/systemd/user"] if USER_MODE else ["/etc/systemd/system"]
+        if USER_MODE:
+            which = "services"
+        enabled = []
+        for base in bases:
+            for t in BOOT_TARGETS:
+                for link in sorted(glob.glob(os.path.join(base, t + ".wants", "*"))):
+                    n = os.path.basename(link)
+                    if not os.path.exists(link):
+                        # left behind by a removed snap (snapd only cleans --global links)
+                        if USER_MODE and n.startswith("snap.") and base == user_config_unit_dir():
+                            try:
+                                os.unlink(link)
+                            except OSError:
+                                pass
+                        continue
+                    if n not in enabled:
+                        enabled.append(n)
+        mounts = [n for n in enabled if n.endswith(".mount")]
+        others = [n for n in enabled if not n.endswith(".mount") and not n.startswith("snapd.")]
+        rc = 0
+        if which in ("all", "mounts"):
+            # replaces snapd.apparmor.service: load snap profiles before any snap runs
+            if os.path.isdir("/sys/kernel/security/apparmor") and \
+                    os.access("/usr/lib/snapd/snapd-apparmor", os.X_OK):
+                subprocess.call(["/usr/lib/snapd/snapd-apparmor", "start"])
+            for n in mounts:
+                if self._start(self.unit(n), set()):
+                    eprint("snapd-compat: failed to mount %s" % n)
+                    rc = 1
+        if which in ("all", "services"):
+            self.o["no_block"] = True
+            for n in others:
+                if n.endswith(".service") or n.endswith(".timer"):
+                    self._start(self.unit(n), set())
+        return rc
+
+    def shutdown(self, args):
+        os.makedirs(STATE_DIR, exist_ok=True)
+        open(os.path.join(STATE_DIR, "stopping"), "w").close()
+        names = []
+        for p in glob.glob(STATE_DIR + "/*.json"):
+            n = os.path.basename(p)[:-5]
+            if n.endswith((".service", ".timer")) and active_state(self.unit(n))[0] != "inactive":
+                names.append(n)
+        self.stop(names)
+        try:
+            os.unlink(os.path.join(STATE_DIR, "stopping"))
+        except OSError:
+            pass
+        return 0
+
+
+# snapd's own daemon is managed by the real init system, never by us; otherwise
+# "systemctl start snapd.service" (used e.g. by snapd when restarting itself)
+# would spawn a second daemon.
+HOST_UNITS = {"snapd.service": "snapd", "snapd.socket": "snapd"}
+# same for the session agent, which runs under the user's own init instance
+HOST_USER_UNITS = {"snapd.session-agent.service": "snapd.session-agent",
+                   "snapd.session-agent.socket": "snapd.session-agent"}
+
+
+def host_unit(name):
+    return (HOST_USER_UNITS if USER_MODE else HOST_UNITS).get(name)
+
+
+def init_ctl(action, svc, no_block=False):
+    """run start|stop|restart|status on the host init system; returns rc"""
+    def have(x):
+        return any(os.access(os.path.join(d, x), os.X_OK) for d in DEFAULT_PATH.split(":"))
+    env = {"PATH": DEFAULT_PATH}
+    if USER_MODE:
+        # only dinit has per-user instances among the inits handled here
+        if not have("dinitctl"):
+            return 3 if action == "status" else 0
+        for k in ("HOME", "XDG_RUNTIME_DIR", "DINIT_SOCKET_PATH"):
+            if k in os.environ:
+                env[k] = os.environ[k]
+        mode = ["--user"]
+    else:
+        mode = ["--system"]
+    if have("dinitctl"):
+        if action == "status":
+            return subprocess.call(["dinitctl"] + mode + ["is-started", svc], env=env,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        args = ["dinitctl"] + mode + (["--no-wait"] if no_block else []) + [action, svc]
+    elif have("rc-service"):
+        args = ["rc-service", svc, action]
+    elif have("sv"):
+        args = ["sv", {"start": "up", "stop": "down"}.get(action, action), svc]
+    elif have("s6-rc"):
+        if action == "status":
+            return 0 if svc in subprocess.run(["s6-rc", "-a", "list"], capture_output=True,
+                                              text=True, env=env).stdout.split() else 3
+        args = ["s6-rc", "-u" if action != "stop" else "-d", "change", svc]
+    else:
+        return 0
+    if action == "status":
+        return subprocess.call(args, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return subprocess.call(args, env=env, stdout=subprocess.DEVNULL)
+
+
+def normalize(name):
+    if "." not in os.path.basename(name) or name.rsplit(".", 1)[1] not in (
+            "service", "mount", "timer", "socket", "target", "path", "slice", "scope",
+            "device", "automount", "swap"):
+        return name + ".service"
+    return name
+
+
+def systemctl_main(argv):
+    opts = {}
+    args = []
+    it = iter(argv)
+    dashdash = False
+    for a in it:
+        if dashdash:
+            args.append(a)
+            continue
+        if a == "--":
+            dashdash = True
+        elif a == "--version":
+            print("systemd %d (%d-snapd-compat)" % (SYSTEMD_VERSION, SYSTEMD_VERSION))
+            print("+PAM +AUDIT -SELINUX +APPARMOR +SECCOMP default-hierarchy=unified")
+            return 0
+        elif a == "--user":
+            opts["user"] = True
+        elif a in ("--global",):
+            opts["user"] = True
+            opts["global"] = True
+        elif a == "--system":
+            opts["user"] = False
+        elif a == "--root":
+            opts["root"] = next(it).rstrip("/")
+        elif a.startswith("--root="):
+            opts["root"] = a.split("=", 1)[1].rstrip("/")
+        elif a in ("--property", "-p"):
+            opts.setdefault("property", []).extend(next(it).split(","))
+        elif a.startswith("--property="):
+            opts.setdefault("property", []).extend(a.split("=", 1)[1].split(","))
+        elif a in ("-s", "--signal"):
+            opts["signal"] = next(it)
+        elif a.startswith("--signal="):
+            opts["signal"] = a.split("=", 1)[1]
+        elif a.startswith("--kill-who=") or a.startswith("--kill-whom="):
+            opts["kill_who"] = a.split("=", 1)[1]
+        elif a == "--no-block":
+            opts["no_block"] = True
+        elif a == "--now":
+            opts["now"] = True
+        elif a in ("-q", "--quiet"):
+            opts["quiet"] = True
+        elif a == "--no-legend":
+            opts["no_legend"] = True
+        elif a in ("-a", "--all"):
+            opts["all"] = True
+        elif a == "--value":
+            opts["value"] = True
+        elif a in ("-t", "--type", "--state", "-n", "--lines", "-o", "--output", "-H", "--host", "-M", "--machine"):
+            next(it, None)
+        elif a.startswith("-"):
+            pass  # --no-reload, --no-pager, --no-ask-password, --full, --plain, ...
+        else:
+            args.append(a)
+    if not args:
+        args = ["list-units"]
+    cmd, names = args[0], args[1:]
+    if opts.get("root") == "/":
+        opts["root"] = ""
+    if opts.get("user") and not opts.get("global") and not opts.get("root"):
+        set_user_mode()
+    c = Ctl(opts)
+    simple_ok = ("daemon-reload", "daemon-reexec", "log-level", "log-target", "set-property",
+                 "revert", "preset", "preset-all", "add-wants", "add-requires", "link")
+    if cmd in simple_ok:
+        return 0
+    table = {
+        "enable": c.enable, "disable": c.disable, "reenable": lambda n: c.disable(n) | c.enable(n),
+        "mask": c.mask, "unmask": c.unmask, "is-enabled": c.is_enabled,
+        "start": c.start, "stop": c.stop, "restart": c.restart,
+        "try-restart": c.try_restart, "condrestart": c.try_restart,
+        "reload": lambda n: c.reload(n), "reload-or-restart": lambda n: c.reload(n, True),
+        "try-reload-or-restart": lambda n: c.reload([x for x in n if active_state(c.unit(x))[0] == "active"], True),
+        "kill": c.kill, "is-active": c.is_active, "is-failed": c.is_failed,
+        "reset-failed": c.reset_failed, "show": c.show, "status": c.status,
+        "list-unit-files": c.list_unit_files, "list-units": c.list_units,
+        "snapd-compat-boot": c.boot, "snapd-compat-shutdown": c.shutdown,
+    }
+    if cmd == "is-system-running":
+        s = "stopping" if os.path.exists(os.path.join(STATE_DIR, "stopping")) else "running"
+        print(s)
+        return 0 if s == "running" else 1
+    if cmd in ("reboot", "poweroff", "halt"):
+        return subprocess.call([cmd])
+    if cmd == "cat":
+        for n in names:
+            u = c.unit(n)
+            if u.path:
+                print("# " + u.path)
+                with open(u.path) as f:
+                    sys.stdout.write(f.read())
+        return 0
+    fn = table.get(cmd)
+    if not fn:
+        eprint("snapd-compat: systemctl %s is not supported" % cmd)
+        return 1
+    if cmd in ("start", "stop", "restart", "enable", "disable", "mask", "unmask", "kill",
+               "reload-or-restart", "try-restart", "reload") and os.geteuid() != 0 and not opts.get("user"):
+        eprint("Failed to %s: Access denied (snapd-compat needs root)" % cmd)
+        return 1
+    return fn(names) or 0
+
+
+# --------------------------------------------------------------------------
+# systemd-run
+
+
+def systemd_run_main(argv):
+    env = dict(os.environ)
+    uid = gid = None
+    wd = None
+    wait = False
+    i = 0
+    with_val = {"--unit", "-u", "-p", "--property", "--description", "--slice", "--service-type",
+                "--uid", "--gid", "-E", "--setenv", "--working-directory", "--nice",
+                "-M", "--machine", "-H", "--host", "--on-active", "--on-calendar",
+                "--timer-property", "--path-property", "--socket-property"}
+    while i < len(argv):
+        a = argv[i]
+        if a == "--":
+            i += 1
+            break
+        if not a.startswith("-"):
+            break
+        key, _, val = a.partition("=")
+        if key in with_val and not _:
+            i += 1
+            val = argv[i]
+        if key in ("--wait", "--pipe", "-P", "--scope", "-t", "--pty"):
+            wait = True
+        elif key == "--uid":
+            uid = val
+        elif key == "--gid":
+            gid = val
+        elif key in ("-E", "--setenv"):
+            if "=" in val:
+                k, v = val.split("=", 1)
+                env[k] = v
+            elif val in os.environ:
+                env[val] = os.environ[val]
+        elif key == "--working-directory":
+            wd = val
+        i += 1
+    cmd = argv[i:]
+    if not cmd:
+        eprint("systemd-run: command line to execute required")
+        return 1
+
+    def prep():
+        if gid is not None:
+            os.setgid(int(gid) if gid.isdigit() else __import__("grp").getgrnam(gid).gr_gid)
+        if uid is not None:
+            import pwd
+            pw = pwd.getpwuid(int(uid)) if uid.isdigit() else pwd.getpwnam(uid)
+            if gid is None:
+                os.setgid(pw.pw_gid)
+            os.initgroups(pw.pw_name, os.getgid())
+            os.setuid(pw.pw_uid)
+        if wd:
+            os.chdir(wd)
+
+    if wait:
+        prep()
+        try:
+            os.execvpe(cmd[0], cmd, env)
+        except OSError as e:
+            eprint("systemd-run: failed to execute %s: %s" % (cmd[0], e))
+            return 127
+    pid = os.fork()
+    if pid == 0:
+        os.setsid()
+        if os.fork() == 0:
+            prep()
+            fd = os.open("/dev/null", os.O_RDWR)
+            for k in (0, 1, 2):
+                os.dup2(fd, k)
+            try:
+                os.execvpe(cmd[0], cmd, env)
+            finally:
+                os._exit(127)
+        os._exit(0)
+    os.waitpid(pid, 0)
+    return 0
+
+
+# --------------------------------------------------------------------------
+# systemd-mount
+
+
+def systemd_mount_main(argv):
+    fstype = None
+    options = []
+    umount = False
+    pos = []
+    it = iter(argv)
+    for a in it:
+        if a in ("-u", "--umount", "--unmount"):
+            umount = True
+        elif a in ("-t", "--type"):
+            fstype = next(it)
+        elif a.startswith("--type="):
+            fstype = a.split("=", 1)[1]
+        elif a in ("-o", "--options"):
+            options.append(next(it))
+        elif a.startswith("--options="):
+            options.append(a.split("=", 1)[1])
+        elif a in ("-p", "--property", "--description", "--fsck", "--timeout-idle-sec", "--automount"):
+            next(it, None)
+        elif a.startswith("-"):
+            pass
+        else:
+            pos.append(a)
+    if umount:
+        rc = 0
+        for p in pos:
+            rc |= subprocess.call(["umount", "-d", "-l", p])
+        return rc
+    if len(pos) < 2:
+        eprint("systemd-mount: need WHAT and WHERE")
+        return 1
+    os.makedirs(pos[1], exist_ok=True)
+    args = ["mount"]
+    if fstype:
+        args += ["-t", fstype]
+    opts = [o for o in ",".join(options).split(",") if o and not o.startswith("x-")]
+    if opts:
+        args += ["-o", ",".join(opts)]
+    return subprocess.call(args + pos[:2])
+
+
+# --------------------------------------------------------------------------
+# systemd-detect-virt
+
+
+def detect_container():
+    if os.path.exists("/run/.containerenv"):
+        return "podman"
+    if os.path.exists("/.dockerenv"):
+        return "docker"
+    try:
+        with open("/proc/1/environ", "rb") as f:
+            for kv in f.read().split(b"\0"):
+                if kv.startswith(b"container="):
+                    return kv.split(b"=", 1)[1].decode() or "container-other"
+    except OSError:
+        pass
+    try:
+        with open("/proc/self/mountinfo") as f:
+            if " / / " in f.read() and os.path.exists("/proc/vz") and not os.path.exists("/proc/bc"):
+                return "openvz"
+    except OSError:
+        pass
+    if os.path.exists("/proc/sys/kernel/osrelease"):
+        with open("/proc/sys/kernel/osrelease") as f:
+            if "Microsoft" in f.read() or "WSL" in open("/proc/sys/kernel/osrelease").read():
+                return "wsl"
+    return None
+
+
+def detect_vm():
+    dmi = ""
+    for f in ("sys_vendor", "product_name", "board_vendor", "bios_vendor", "product_version"):
+        try:
+            with open("/sys/class/dmi/id/" + f) as fh:
+                dmi += " " + fh.read().strip()
+        except OSError:
+            pass
+    table = [("QEMU", "qemu"), ("KVM", "kvm"), ("VMware", "vmware"), ("VirtualBox", "oracle"),
+             ("innotek", "oracle"), ("Xen", "xen"), ("Bochs", "bochs"), ("Parallels", "parallels"),
+             ("BHYVE", "bhyve"), ("Amazon EC2", "amazon"), ("Google Compute Engine", "google")]
+    for k, v in table:
+        if k in dmi:
+            return v
+    if "Microsoft Corporation" in dmi and "Virtual Machine" in dmi:
+        return "microsoft"
+    try:
+        with open("/sys/hypervisor/type") as f:
+            t = f.read().strip()
+            if t:
+                return t
+    except OSError:
+        pass
+    try:
+        with open("/proc/cpuinfo") as f:
+            for l in f:
+                if l.startswith("flags") and " hypervisor" in l:
+                    return "vm-other"
+    except OSError:
+        pass
+    return None
+
+
+def detect_virt_main(argv):
+    quiet = any(a in ("-q", "--quiet") for a in argv)
+    if any(a in ("-c", "--container") for a in argv):
+        r = detect_container()
+    elif any(a in ("-v", "--vm") for a in argv):
+        r = detect_vm()
+    else:
+        r = detect_container() or detect_vm()
+    if not quiet:
+        print(r or "none")
+    return 0 if r else 1
+
+
+# --------------------------------------------------------------------------
+# journalctl
+
+
+def journalctl_main(argv):
+    units = []
+    n = 10
+    follow = False
+    output = "short"
+    it = iter(argv)
+    for a in it:
+        if a in ("-u", "--unit"):
+            units.append(normalize(next(it)))
+        elif a.startswith("--unit="):
+            units.append(normalize(a.split("=", 1)[1]))
+        elif a in ("-n", "--lines"):
+            v = next(it)
+            n = None if v == "all" else int(v)
+        elif a.startswith("--lines="):
+            v = a.split("=", 1)[1]
+            n = None if v == "all" else int(v)
+        elif a == "--no-tail":
+            n = None
+        elif a in ("-f", "--follow"):
+            follow = True
+        elif a in ("-o", "--output"):
+            output = next(it)
+        elif a.startswith("--output="):
+            output = a.split("=", 1)[1]
+        elif a in ("-b", "--boot"):
+            pass
+    if units:
+        files = [os.path.join(LOG_DIR, u + ".jsonl") for u in units]
+    else:
+        files = sorted(glob.glob(os.path.join(LOG_DIR, "*.jsonl")))
+
+    def fmt(rec):
+        if output == "json":
+            return json.dumps(rec)
+        if output == "cat":
+            return rec.get("MESSAGE", "")
+        ts = int(rec.get("__REALTIME_TIMESTAMP", "0")) / 1e6
+        return "%s %s[%s]: %s" % (time.strftime("%b %d %H:%M:%S", time.localtime(ts)),
+                                  rec.get("SYSLOG_IDENTIFIER", "?"), rec.get("_PID", "?"),
+                                  rec.get("MESSAGE", ""))
+
+    recs = []
+    pos = {}
+    for f in files:
+        for old in (f + ".1", f):
+            try:
+                with open(old) as fh:
+                    for l in fh:
+                        try:
+                            recs.append(json.loads(l))
+                        except ValueError:
+                            pass
+                    if old == f:
+                        pos[f] = fh.tell()
+            except OSError:
+                if old == f:
+                    pos[f] = 0
+    recs.sort(key=lambda r: int(r.get("__REALTIME_TIMESTAMP", "0")))
+    if n is not None:
+        recs = recs[-n:] if n > 0 else []
+    try:
+        for r in recs:
+            print(fmt(r))
+        sys.stdout.flush()
+        while follow:
+            time.sleep(0.5)
+            for f in files:
+                try:
+                    if os.path.getsize(f) < pos.get(f, 0):
+                        pos[f] = 0
+                    with open(f) as fh:
+                        fh.seek(pos.get(f, 0))
+                        for l in fh:
+                            try:
+                                print(fmt(json.loads(l)))
+                            except ValueError:
+                                pass
+                        pos[f] = fh.tell()
+                except OSError:
+                    pass
+            sys.stdout.flush()
+    except (BrokenPipeError, KeyboardInterrupt):
+        pass
+    return 0
+
+
+# --------------------------------------------------------------------------
+
+
+def main():
+    prog = os.environ.pop("SNAPD_COMPAT_AS", None) or PROG
+    argv = sys.argv[1:]
+    if os.environ.pop("SNAPD_COMPAT_USER", None) == "1":
+        set_user_mode()
+    if argv and argv[0] == "__supervise":
+        return Supervisor(argv[1]).run()
+    if argv and argv[0] == "__timer":
+        return run_timer(argv[1])
+    if prog in ("snapd-compat",) and argv and argv[0] in (
+            "systemctl", "systemd-run", "systemd-mount", "systemd-detect-virt", "journalctl"):
+        prog, argv = argv[0], argv[1:]
+    if prog == "systemctl":
+        return systemctl_main(argv)
+    if prog == "systemd-run":
+        return systemd_run_main(argv)
+    if prog == "systemd-mount":
+        return systemd_mount_main(argv)
+    if prog == "systemd-detect-virt":
+        return detect_virt_main(argv)
+    if prog == "journalctl":
+        return journalctl_main(argv)
+    eprint("usage: snapd-compat {systemctl|systemd-run|systemd-mount|systemd-detect-virt|journalctl} ...")
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        sys.exit(0)

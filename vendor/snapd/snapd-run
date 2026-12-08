@@ -1,0 +1,16 @@
+#!/bin/sh
+# dinit launcher for snapd (replaces snapd.service + snapd.socket)
+# systemd runs system services with WorkingDirectory=/; some hooks rely on it
+# (e.g. mesa-2604 uses "#!bin/sh"). dinit would otherwise leave us in /etc/dinit.d.
+cd / || exit 1
+set -a
+[ -r /etc/default/snapd ] && . /etc/default/snapd
+[ -r /var/lib/snapd/environment/snapd.conf ] && . /var/lib/snapd/environment/snapd.conf
+set +a
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
+# snapd normally goes to "standby" (exits) when idle and relies on systemd
+# socket activation to be woken up again; there is no socket activation here.
+export SNAPD_STANDBY_WAIT="${SNAPD_STANDBY_WAIT:-876000h}"
+export SNAP_REEXEC=0
+echo -900 > /proc/self/oom_score_adj 2>/dev/null
+exec /usr/lib/snapd/snapd

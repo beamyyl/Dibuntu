@@ -1,0 +1,4 @@
+type     = process
+command  = /usr/lib/snapd/compat/snapd-polkit-agent
+restart  = false
+log-type = buffer

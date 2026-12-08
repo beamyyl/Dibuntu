@@ -1,0 +1,6 @@
+type         = scripted
+command      = /usr/lib/snapd/compat/systemctl --user snapd-compat-boot services
+stop-command = /usr/lib/snapd/compat/systemctl --user snapd-compat-shutdown
+working-dir  = $HOME
+waits-for    = dbus
+waits-for    = snapd.session-agent

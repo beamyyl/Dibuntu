@@ -1,0 +1,170 @@
+#!/bin/sh
+# Make host GTK themes and cursor themes visible to snap apps.
+#
+# Snaps cannot see /usr/share/themes, /usr/share/icons, ~/.themes or ~/.icons
+# of the host, so they fall back to light Adwaita and a different cursor.
+# Every desktop snap can see /var/lib/snapd/desktop (same directory inside and
+# outside the sandbox), so this mirrors:
+#   GTK themes    -> /var/lib/snapd/desktop/themes      (found via XDG_DATA_DIRS)
+#   cursor themes -> /var/lib/snapd/desktop/icons/NAME  (found via XCURSOR_PATH,
+#                    which snap run sets for snaps, see patch 0004)
+#
+# Files are hard-linked when possible (no extra disk space), copied otherwise.
+#
+# Runs once at boot (snapd-themes service, after all filesystems are mounted)
+# and exits; nothing stays in the background. To pick up a new theme without
+# rebooting:
+#
+#   sudo /usr/lib/snapd/compat/snapd-theme-sync           (if anything changed)
+#   sudo /usr/lib/snapd/compat/snapd-theme-sync --force   (unconditionally)
+#   sudo /usr/lib/snapd/compat/snapd-theme-sync --clean   (remove the mirror)
+set -u
+
+DESKTOP=/var/lib/snapd/desktop
+THEMES=$DESKTOP/themes
+ICONS=$DESKTOP/icons           # shared with snapd (hicolor etc.)
+STAMP=$DESKTOP/.themes.sig
+MARK=.snapd-theme-sync         # marks cursor dirs we own inside $ICONS
+
+# "owner_home|dir" lines in priority order (first one wins on a name clash):
+# users' own dirs before system ones. $1 = themes or icons
+sources() {
+    awk -F: '$3 >= 1000 && $3 < 60000 && $6 ~ "^/" {print $6}' /etc/passwd |
+    while read -r home; do
+        [ -d "$home/.local/share/$1" ] && echo "$home|$home/.local/share/$1"
+        [ "$1" = themes ] && [ -d "$home/.themes" ] && echo "$home|$home/.themes"
+        [ "$1" = icons ] && [ -d "$home/.icons" ] && echo "$home|$home/.icons"
+    done
+    for d in /usr/local/share/$1 /usr/share/$1; do
+        [ -d "$d" ] && echo "-|$d"
+    done
+}
+
+# anything that changes when a theme is added, removed or replaced
+signature() {
+    { sources themes; sources icons; } | while IFS='|' read -r _ dir; do
+        find -L "$dir" -mindepth 1 -maxdepth 2 -printf '%p %T@\n' 2>/dev/null
+    done | md5sum | cut -d' ' -f1
+}
+
+# is $1 (a resolved path) somewhere a theme may legitimately live for owner $2?
+# (~/.themes/X is often a symlink: follow it, but never as root into places
+# the theme's owner could not have put a theme)
+allowed() {
+    case "$1" in
+        /usr/share/*|/usr/local/share/*|/opt/*) return 0 ;;
+    esac
+    [ "$2" != - ] || return 1
+    case "$1" in "$2"/*) return 0 ;; esac
+    return 1
+}
+
+# link_tree SRC DST: hardlink copy, plain copy as fallback
+link_tree() {
+    mkdir -p "$2" || return 1
+    cp -al "$1/." "$2/" 2>/dev/null && return 0
+    rm -rf "$2"; mkdir -p "$2" || return 1
+    cp -a "$1/." "$2/" 2>/dev/null || { rm -rf "$2"; return 1; }
+}
+
+sync_gtk() {
+    new="$DESKTOP/.themes.new.$$"
+    rm -rf "$new"; mkdir -p "$new" || return 1
+    n=0
+    sources themes > "$new.list"
+    while IFS='|' read -r owner dir; do
+        for t in "$dir"/*/; do
+            [ -d "$t" ] || continue
+            name=$(basename "$t")
+            [ -e "$new/$name" ] && continue                   # higher priority won
+            # only GTK themes (skip pure shell/metacity/xfwm themes)
+            [ -d "$t/gtk-2.0" ] || [ -d "$t/gtk-3.0" ] || [ -d "$t/gtk-4.0" ] || continue
+            real=$(realpath -e "$t" 2>/dev/null) || continue
+            allowed "$real" "$owner" || continue
+            link_tree "$real" "$new/$name" || continue
+            chmod 755 "$new/$name"
+            n=$((n + 1))
+        done
+    done < "$new.list"
+    rm -f "$new.list"
+    chmod 755 "$new"
+    old="$DESKTOP/.themes.old.$$"
+    [ -e "$THEMES" ] && mv "$THEMES" "$old"
+    mv "$new" "$THEMES"
+    rm -rf "$old"
+    echo "snapd-theme-sync: $n GTK themes available to snaps"
+}
+
+# remove the cursor dirs we created earlier (never anything snapd made)
+clean_cursors() {
+    for d in "$ICONS"/*/; do
+        [ -f "$d/$MARK" ] && rm -rf "$d"
+    done
+    return 0
+}
+
+sync_cursors() {
+    mkdir -p "$ICONS" || return 1
+    new="$DESKTOP/.cursors.new.$$"
+    rm -rf "$new"; mkdir -p "$new" || return 1
+    n=0
+    sources icons > "$new.list"
+    while IFS='|' read -r owner dir; do
+        for t in "$dir"/*/; do
+            [ -d "$t/cursors" ] || continue                   # cursor themes only
+            name=$(basename "$t")
+            [ -e "$new/$name" ] && continue                   # higher priority won
+            real=$(realpath -e "$t" 2>/dev/null) || continue
+            cur=$(realpath -e "$t/cursors" 2>/dev/null) || continue
+            allowed "$real" "$owner" && allowed "$cur" "$owner" || continue
+            link_tree "$cur" "$new/$name/cursors" || continue
+            # index.theme carries Inherits= for missing cursor shapes
+            [ -f "$real/index.theme" ] && cp -L "$real/index.theme" "$new/$name/" 2>/dev/null
+            : > "$new/$name/$MARK"
+            chmod 755 "$new/$name"
+            n=$((n + 1))
+        done
+    done < "$new.list"
+    rm -f "$new.list"
+    clean_cursors
+    for d in "$new"/*/; do
+        [ -d "$d" ] || continue
+        name=$(basename "$d")
+        [ -e "$ICONS/$name" ] && continue                     # snapd's own (hicolor)
+        mv "$d" "$ICONS/$name"
+    done
+    rm -rf "$new"
+    echo "snapd-theme-sync: $n cursor themes available to snaps"
+}
+
+sync_now() {
+    [ -d /var/lib/snapd ] || return 0                         # snapd not installed (yet)
+    mkdir -p "$DESKTOP" 2>/dev/null
+    # never fight a read-only or half-mounted filesystem: just skip this boot
+    if ! touch "$DESKTOP/.w.$$" 2>/dev/null; then
+        echo "snapd-theme-sync: $DESKTOP not writable, skipping" >&2
+        return 1
+    fi
+    rm -f "$DESKTOP/.w.$$"
+    sync_gtk || echo "snapd-theme-sync: GTK theme sync failed" >&2
+    sync_cursors || echo "snapd-theme-sync: cursor theme sync failed" >&2
+    return 0
+}
+
+case "${1:-}" in --clean|--force|"") [ "$(id -u)" -eq 0 ] || { echo "snapd-theme-sync: needs root (use sudo)" >&2; exit 1; } ;; esac
+
+case "${1:-}" in
+    --clean)
+        rm -rf "$THEMES" "$STAMP"; clean_cursors ;;
+    --force)
+        sync_now && signature > "$STAMP" ;;
+    "")
+        sig=$(signature)
+        if [ ! -d "$THEMES" ] || [ "$sig" != "$(cat "$STAMP" 2>/dev/null)" ]; then
+            sync_now && echo "$sig" > "$STAMP"
+        fi ;;
+    *)
+        sed -n '2,20p' "$0"; exit 2 ;;
+esac
+# a cosmetic feature must never fail anything, least of all boot
+exit 0

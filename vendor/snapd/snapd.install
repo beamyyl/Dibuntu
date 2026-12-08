@@ -1,0 +1,25 @@
+_set_snap_confine_caps() {
+  /usr/bin/setcap -q - /usr/lib/snapd/snap-confine < /usr/lib/snapd/snap-confine.v2-only.caps
+}
+
+post_install() {
+  _set_snap_confine_caps
+  echo
+  echo ">>> snapd (dinit port) installed. Enable it with:"
+  echo ">>>    dinitctl enable snapd && dinitctl enable snapd-services && dinitctl enable snapd-themes"
+  echo ">>> Snap service logs: snap logs <snap>  (stored in /var/log/snapd-compat)"
+  echo ">>> Add /var/lib/snapd/snap/bin to PATH (profile.d/fish vendor_conf provided)."
+  echo
+}
+
+pre_remove() {
+  dinitctl stop snapd-services >/dev/null 2>&1 || :
+  dinitctl stop snapd >/dev/null 2>&1 || :
+  /usr/lib/snapd/snap-mgmt --purge || :
+}
+
+post_upgrade() {
+  chmod 111 /var/lib/snapd/void || true
+  _set_snap_confine_caps
+  echo ">>> Restart snapd to pick up the new version: dinitctl restart snapd"
+}

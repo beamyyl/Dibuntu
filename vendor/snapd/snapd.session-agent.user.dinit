@@ -1,0 +1,6 @@
+type        = process
+command     = /usr/bin/snap userd --agent
+working-dir = $HOME
+waits-for   = dbus
+restart     = true
+log-type    = buffer

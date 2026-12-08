@@ -1,0 +1,9 @@
+#!/bin/sh
+# Run from XDG autostart at graphical login: hand the display to the user
+# dinit and (re)start the polkit agent for the turnstile session.
+command -v dinitctl >/dev/null || exit 0
+dinitctl --user list >/dev/null 2>&1 || exit 0
+dinitctl --user setenv WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE \
+    XDG_SESSION_DESKTOP DESKTOP_SESSION XAUTHORITY >/dev/null 2>&1
+dinitctl --user stop snapd-polkit-agent >/dev/null 2>&1
+exec dinitctl --user start snapd-polkit-agent >/dev/null 2>&1

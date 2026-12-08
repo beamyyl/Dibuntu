@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=snapd polkit agent (turnstile session)
+Comment=Lets polkit ask for passwords for apps started from terminals and D-Bus
+Exec=/usr/lib/snapd/compat/snapd-polkit-agent-login
+NoDisplay=true
+X-KDE-autostart-phase=2

@@ -1,0 +1,10 @@
+type            = process
+working-dir     = /
+command         = /usr/lib/snapd/compat/snapd-run
+depends-on      = snapd-mounts
+waits-for       = dbus
+after           = network.target
+restart         = true
+smooth-recovery = true
+logfile         = /var/log/dinit/snapd.log
+before          = login.target

@@ -1,0 +1,14 @@
+#!/bin/sh
+# snapd-dinit: last command-chain element of strictly confined snap apps
+# (added by snap-exec, patch 0004). Runs inside the sandbox right before the
+# app and puts the host cursor themes (mirrored by snapd-theme-sync into
+# /var/lib/snapd/desktop/icons) first in XCURSOR_PATH, after desktop-launch
+# has reset it to the runtime's own cursors.
+d=/var/lib/snapd/desktop/icons
+case ":${XCURSOR_PATH:-}:" in
+    *":$d:"*) ;;
+    ::) XCURSOR_PATH="~/.local/share/icons:~/.icons:$d:/usr/share/icons:/usr/share/pixmaps" ;;
+    *)  XCURSOR_PATH="$d:$XCURSOR_PATH" ;;
+esac
+export XCURSOR_PATH
+exec "$@"

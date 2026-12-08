@@ -1,0 +1,6 @@
+type         = scripted
+working-dir  = /
+command      = /usr/lib/snapd/compat/systemctl snapd-compat-boot mounts
+depends-on   = local.target
+waits-for    = early-modules.target
+logfile      = /var/log/dinit/snapd-mounts.log

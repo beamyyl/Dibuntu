@@ -1,0 +1,8 @@
+#!/bin/sh
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+echo 'Dinitbuntu: syncing filesystems'
+sync
+timeout --kill-after=2s 8s swapoff -a
+timeout --kill-after=2s 12s umount -a -r -t nosysfs,proc,devtmpfs,tmpfs,cgroup,cgroup2,securityfs,devpts
+mount -n -o remount,ro / || exit 1
+sync

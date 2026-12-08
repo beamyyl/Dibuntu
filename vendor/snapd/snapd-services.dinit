@@ -1,0 +1,7 @@
+type         = scripted
+working-dir  = /
+command      = /usr/lib/snapd/compat/systemctl snapd-compat-boot services
+stop-command = /usr/lib/snapd/compat/systemctl snapd-compat-shutdown
+depends-on   = snapd-mounts
+waits-for    = snapd
+logfile      = /var/log/dinit/snapd-services.log

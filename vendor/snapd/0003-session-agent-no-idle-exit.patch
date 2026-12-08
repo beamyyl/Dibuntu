@@ -1,0 +1,33 @@
+--- a/usersession/agent/session_agent.go	2026-11-18 21:37:36.739444143 +0200
++++ b/usersession/agent/session_agent.go	2026-11-18 21:37:36.740374359 +0200
+@@ -53,6 +53,9 @@
+ 
+ 	idle        *idleTracker
+ 	IdleTimeout time.Duration
++	// activated is false when the socket was not passed in by a socket
++	// activating service manager (e.g. started by dinit --user)
++	activated bool
+ }
+ 
+ const sessionAgentBusName = "io.snapcraft.SessionAgent"
+@@ -190,6 +193,7 @@
+ 	}
+ 
+ 	agentSocket := fmt.Sprintf("%s/%d/snapd-session-agent.socket", dirs.XdgRuntimeDirBase, os.Getuid())
++	_, s.activated = listenerMap[agentSocket]
+ 	if l, err := netutil.GetListener(agentSocket, listenerMap); err != nil {
+ 		return fmt.Errorf("cannot listen on socket %s: %v", agentSocket, err)
+ 	} else {
+@@ -246,7 +250,11 @@
+ func (s *SessionAgent) Start() {
+ 	s.tomb.Go(s.runServer)
+ 	s.tomb.Go(s.shutdownServerOnKill)
+-	s.tomb.Go(s.exitOnIdle)
++	// Exiting when idle only makes sense when something (systemd socket
++	// activation) starts us again on the next connection.
++	if s.activated {
++		s.tomb.Go(s.exitOnIdle)
++	}
+ 	if s.notificationMgr != nil {
+ 		s.tomb.Go(s.handleNotifications)
+ 	}

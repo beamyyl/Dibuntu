@@ -1,0 +1,8 @@
+type          = scripted
+command       = /usr/lib/snapd/compat/snapd-theme-sync
+working-dir   = /
+depends-on    = local.target
+after         = snapd-mounts
+restart       = false
+start-timeout = 60
+logfile       = /var/log/dinit/snapd-themes.log
