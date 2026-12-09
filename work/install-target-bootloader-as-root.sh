@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 target=${DIBUNTU_TARGET:?Pass a target through install.sh}
 esp=${DIBUNTU_ESP:?Pass an EFI mount through install.sh}
@@ -35,7 +36,7 @@ if ! grep -Eq '[[:space:]]/boot/efi[[:space:]]' "$target/etc/fstab"; then
 fi
 chroot "$target" /usr/bin/env DEBIAN_FRONTEND=noninteractive \
     /usr/bin/apt-get install -y --no-install-recommends grub-efi-amd64-bin
-if grep -q '^GRUB_DISTRIBUTOR=' "$target/etc/default/grub"; then
+if [[ -f $target/etc/default/grub ]] && grep -q '^GRUB_DISTRIBUTOR=' "$target/etc/default/grub"; then
     sed -i 's/^GRUB_DISTRIBUTOR=.*/GRUB_DISTRIBUTOR="Dibuntu"/' "$target/etc/default/grub"
 else
     printf '\nGRUB_DISTRIBUTOR="Dibuntu"\n' >> "$target/etc/default/grub"

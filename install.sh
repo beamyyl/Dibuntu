@@ -8,6 +8,7 @@ usage() {
 if [[ ${1:-} == --help ]]; then usage; exit 0; fi
 if [[ $EUID != 0 ]]; then exec sudo -- "$(realpath "$0")" "$@"; fi
 DIBUNTU_NVRAM=yes
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 if [[ ${1:-} == --no-nvram ]]; then DIBUNTU_NVRAM=no; shift; fi
 (( $# == 2 || $# == 3 )) || { usage >&2; exit 2; }
 assets=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/work" && pwd)

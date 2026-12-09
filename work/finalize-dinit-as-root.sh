@@ -331,7 +331,7 @@ ln -sfn /usr/bin/dinit-init "$BASE/sbin/init"
 mkdir -p "$BASE/etc/dinit.d/boot.d"
 in_target "$BASE" /usr/bin/systemd-sysusers
 bash "$ASSETS/prepare-desktop-as-root.sh" "$BASE"
-in_target "$BASE" /usr/bin/snap version
+in_target "$BASE" /usr/bin/snap help >/dev/null
 in_target "$BASE" /usr/bin/dinit-check -d /etc/dinit.d -s boot
 audit=$(in_target "$BASE" /usr/bin/dpkg --audit)
 if [[ -n $audit ]]; then

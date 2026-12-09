@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 [[ $EUID == 0 && $(readlink /sbin/init) == /usr/bin/dinit-init &&
    -f /etc/dinit.d/gdm ]] || {
@@ -17,9 +18,16 @@ chmod 0755 "$build_dir"
 source_list=$(mktemp /tmp/dinitbuntu-gdm-sources.XXXXXXXX)
 trap 'rm -f -- "$source_list"; rm -rf -- "$build_dir"' EXIT
 chmod 0644 "$source_list"
-sed -n '/^deb[[:space:]]/p; s/^deb\([[:space:]]\)/deb-src\1/p' /etc/apt/sources.list > "$source_list"
-apt_options=(-o "Dir::Etc::sourcelist=$source_list")
-apt-get "${apt_options[@]}" update --error-on=any --no-list-cleanup
+awk '$1 == "deb" {print; if ($4 == "main") print "deb-src", $2, $3, "main"}' \
+    /etc/apt/sources.list > "$source_list"
+apt_options=(-o "Dir::Etc::sourcelist=$source_list" -o Acquire::Retries=3)
+for attempt in 1 2 3; do
+    if apt-get "${apt_options[@]}" update --error-on=any --no-list-cleanup; then
+        break
+    fi
+    if (( attempt == 3 )); then exit 1; fi
+    sleep "$((attempt * 5))"
+done
 # Use the current archive build, including security updates. Old installed
 # versions can disappear from the archive's signed source index.
 binary_version=$(apt-cache policy gdm3 | awk '/Candidate:/ {print $2}')
@@ -51,7 +59,13 @@ if [[ $(dpkg-query -W -f='${Version}' gdm3) != "$binary_version" ||
 
     gdm_deb="$build_dir/gdm3_${binary_version#*:}_$(dpkg --print-architecture).deb"
     [[ -f $gdm_deb ]] || { echo "Expected built package at $gdm_deb." >&2; exit 1; }
-    apt-get "${apt_options[@]}" --no-remove install -y --reinstall "$gdm_deb"
+    if [[ $(dpkg-query -W -f='${Version}' gdm3) == "$binary_version" ]]; then
+        # APT can classify a local replacement of the same version as a
+        # downgrade. Its version-matched dependencies are already installed.
+        dpkg -i "$gdm_deb"
+    else
+        apt-get "${apt_options[@]}" --no-remove install -y "$gdm_deb"
+    fi
     install -d /var/lib/dinitbuntu
     sha256sum /usr/sbin/gdm3 /usr/libexec/gdm-session-worker > "$build_record"
 fi

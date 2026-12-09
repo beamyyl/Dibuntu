@@ -8,3 +8,6 @@
 /work/artix-pkgs/*.pkg.tar.*
 /work/fix-dinit-root-readonly-as-root.sh
 __pycache__/
+
+/work/artix-pkgs/gnome-session-sysvinit/.BUILDINFO
+/work/artix-pkgs/gnome-session-sysvinit/.MTREE
