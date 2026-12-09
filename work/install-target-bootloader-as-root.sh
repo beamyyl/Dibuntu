@@ -42,7 +42,7 @@ else
     printf '\nGRUB_DISTRIBUTOR="Dibuntu"\n' >> "$target/etc/default/grub"
 fi
 chroot "$target" /usr/sbin/grub-install --target=x86_64-efi --efi-directory=/boot/efi \
-    --bootloader-id=Dibuntu --no-nvram --recheck
+    --bootloader-id=Dibuntu --no-nvram --recheck --modules="part_gpt part_msdos ext2 fat"
 chroot "$target" /usr/sbin/grub-mkconfig -o /boot/grub/grub.cfg
 BOOT
 
