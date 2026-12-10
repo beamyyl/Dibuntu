@@ -14,27 +14,31 @@ def partition(path, filesystem, size, kind=None):
             "size": size, "partuuid": path, "maj:min": "8:1"}
 
 
-def disk(*parts, sector=512, sequence="1", blocked=False, table="gpt"):
-    node = {"path": "/dev/sda", "type": "disk", "size": 64 * GIB, "log-sec": sector,
+def disk(*parts, sector=512, sequence="1", blocked=False, table="gpt", size=64 * GIB):
+    node = {"path": "/dev/sda", "type": "disk", "size": size, "log-sec": sector,
             "pttype": table, "children": list(parts)}
-    return Disk(node, sequence, blocked, (Extent(GIB // sector, 64 * GIB // sector - 34),))
+    return Disk(node, sequence, blocked, (Extent(GIB // sector, size // sector - 34),))
 
 
 class StorageTest(unittest.TestCase):
     def test_erase_layout_on_512_and_4096_byte_disks(self):
         for sector in (512, 4096):
             with self.subTest(sector=sector):
-                plan = Plan("erase", (disk(sector=sector),))
+                plan = Plan("erase", (disk(sector=sector, size=8 * GIB),))
                 plan.validate()
                 efi, root = plan.layout()
                 self.assertEqual(efi.start * sector, MIB)
                 self.assertEqual(efi.sectors * sector, GIB)
                 self.assertEqual(efi.end + 1, root.start)
-                self.assertGreaterEqual(root.sectors * sector, 32 * GIB)
+                self.assertEqual(root.sectors * sector, 7 * GIB - 2 * MIB)
                 self.assertTrue(plan.destructive)
 
+    def test_erase_layout_requires_room_after_the_efi_partition(self):
+        with self.assertRaisesRegex(ValueError, "no space for a root partition"):
+            Plan("erase", (disk(size=GIB),)).validate()
+
     def test_free_extent_reuses_efi_and_stays_within_the_extent(self):
-        current = disk(partition("/dev/sda1", "vfat", GIB, ESP))
+        current = disk(partition("/dev/sda1", "vfat", GIB, ESP), size=8 * GIB)
         extent, = current.free
         plan = Plan("free", (current,), extent=extent)
         plan.validate()
@@ -51,7 +55,7 @@ class StorageTest(unittest.TestCase):
 
     def test_manual_assignments_and_no_unrequested_format(self):
         current = disk(partition("/dev/sda1", "vfat", GIB, ESP),
-                       partition("/dev/sda2", "ext4", 40 * GIB),
+                       partition("/dev/sda2", "ext4", 8 * GIB),
                        partition("/dev/sda3", "swap", 2 * GIB))
         selected = (Assignment("/dev/sda1", "/boot/efi"), Assignment("/dev/sda2", "/"),
                     Assignment("/dev/sda3", "swap"))
@@ -64,7 +68,7 @@ class StorageTest(unittest.TestCase):
 
     def test_existing_format_is_explicit(self):
         current = disk(partition("/dev/sda1", "vfat", GIB, ESP),
-                       partition("/dev/sda2", "xfs", 40 * GIB))
+                       partition("/dev/sda2", "xfs", 8 * GIB))
         efi = Assignment("/dev/sda1", "/boot/efi")
         with self.assertRaisesRegex(ValueError, "selected for formatting"):
             Plan("existing", (current,), (efi, Assignment("/dev/sda2", "/"))).validate()

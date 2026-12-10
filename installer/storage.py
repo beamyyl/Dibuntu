@@ -15,7 +15,6 @@ GIB = 1024**3
 MIB = 1024**2
 ESP = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
 LINUX = "0fc63daf-8483-4772-8e79-3d69d8477de4"
-MIN_ROOT = 32 * GIB
 FIELDS = ("PATH,KNAME,TYPE,MODEL,SIZE,RO,SERIAL,WWN,PTTYPE,PTUUID,PARTUUID,"
           "PARTTYPE,FSTYPE,UUID,MAJ:MIN,MOUNTPOINTS,LOG-SEC,START,LABEL")
 REPO = Path(__file__).resolve().parents[1]
@@ -173,8 +172,8 @@ class Plan:
         end = (extent.end + 1) // unit * unit
         esp = self.mode == "erase" or not disk.esps
         root = first + (GIB // disk.sector if esp else 0)
-        if (end - root) * disk.sector < MIN_ROOT:
-            raise ValueError("This layout needs at least 32 GiB for root after alignment and EFI space.")
+        if end <= root:
+            raise ValueError("This layout has no space for a root partition after alignment and EFI space.")
         return (Extent(first, root - 1) if esp else None, Extent(root, end - 1))
 
     def validate(self):
@@ -197,8 +196,6 @@ class Plan:
             raise ValueError("Assign a root partition and an EFI System Partition.")
         for entry in self.assignments:
             disk, partition = partitions[entry.path]
-            if entry.role == "/" and partition["size"] < MIN_ROOT:
-                raise ValueError("The root partition must be at least 32 GiB.")
             if partition in disk.esps and entry.role != "/boot/efi":
                 raise ValueError(f"{entry.path} is reserved for use as an EFI System Partition.")
             if entry.role == "/boot/efi":

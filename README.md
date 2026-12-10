@@ -14,7 +14,7 @@ Run from the checkout. The signed bundle in `./bundle` and its trusted public ke
 
 To select another signed bundle, set `DIBUNTU_BUNDLE` to its directory. If it uses a different signing key, set `DIBUNTU_SIGNER` to the new key’s full primary fingerprint from a trusted source.
 
-The wizard collects a desktop, storage, keyboard layout, time zone, hostname, and account details. Select an empty ext4 root and a FAT32 EFI System Partition, erase a disk, select one contiguous unallocated GPT extent, or edit the available disks with GParted and assign the resulting partitions. GParted applies its own queued changes when you confirm them in GParted. The wizard shows the mount points and asks separately before it writes a partition table or formats a partition. Root needs at least 32 GiB.
+The wizard collects a desktop, storage, keyboard layout, time zone, hostname, and account details. Select an empty ext4 root and a FAT32 EFI System Partition, erase a disk, select one contiguous unallocated GPT extent, or edit the available disks with GParted and assign the resulting partitions. GParted applies its own queued changes when you confirm them in GParted. The wizard shows the mount points and asks separately before it writes a partition table or formats a partition.
 
 The bootloader is written to `EFI/Dibuntu/grubx64.efi`. Select **Dibuntu** in the firmware boot menu for the first boot. The installer preserves existing loaders and the firmware boot order.
 
@@ -67,7 +67,7 @@ Transfer the checkout and the signed bundle privately before testing. The instal
 
 ## VM acceptance
 
-Use fresh UEFI variables and disposable disks of at least 48 GiB. Keep a second disk mounted in the live session to verify that it cannot be selected. Boot the stock Arch ISO and run one install for each desktop. Check login, NetworkManager, working audio, a tty2 login, Snap installation and launch, and shutdown. Use a fourth run to exercise existing and manual assignments with `/home`, a data path, and swap.
+Use fresh UEFI variables and disposable disks sized for the desktops being tested. Keep a second disk mounted in the live session to verify that it cannot be selected. Boot the stock Arch ISO and run one install for each desktop. Check login, NetworkManager, working audio, a tty2 login, Snap installation and launch, and shutdown. Use a fourth run to exercise existing and manual assignments with `/home`, a data path, and swap.
 
 On a GPT disk with an existing FAT32 ESP and neighboring data partitions, record the partition UUIDs, EFI loader hashes, and `efibootmgr` boot order before a free-space install. Compare them afterward. Cancel once at review and repeat with a changed disk identity before starting the install. Check that the installer writes nothing in those runs.
 
