@@ -10,7 +10,7 @@ Usage: ./install.sh
        ./install.sh --refresh-apt
 
 Set DIBUNTU_BUNDLE to the private release directory (defaults to ./bundle).
-Set DIBUNTU_SIGNER to the release signing key's full primary fingerprint.
+Set DIBUNTU_SIGNER to the full primary fingerprint of the selected bundle signer.
 The console command expects an empty mounted ext4 root and a mounted FAT32 ESP.
 HELP
     exit 0
@@ -19,9 +19,14 @@ if (( EUID != 0 )); then
     exec sudo --preserve-env=DIBUNTU_BUNDLE,DIBUNTU_SIGNER -- "$repo/install.sh" "$@"
 fi
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-DIBUNTU_BUNDLE=$(realpath -e -- "${DIBUNTU_BUNDLE:-$repo/bundle}")
+bundle=${DIBUNTU_BUNDLE:-$repo/bundle}
+if [[ ! -d $bundle ]]; then
+    printf 'Release bundle directory missing at %s. Build or obtain a signed bundle as described in README.md, then extract it beside install.sh or set DIBUNTU_BUNDLE.\n' "$bundle" >&2
+    exit 1
+fi
+DIBUNTU_BUNDLE=$(realpath -e -- "$bundle")
 export DIBUNTU_BUNDLE
-export DIBUNTU_SIGNER=${DIBUNTU_SIGNER:?Set the trusted release signing fingerprint}
+export DIBUNTU_SIGNER=${DIBUNTU_SIGNER:?Set DIBUNTU_SIGNER to the full primary fingerprint of the selected bundle signer}
 install -d /run/lock
 exec 9>/run/lock/dibuntu-installer.lock
 flock -n 9 || { echo 'Another Dibuntu installer is running.' >&2; exit 1; }

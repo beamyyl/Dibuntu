@@ -6,7 +6,7 @@ Dibuntu installs Ubuntu 26.10 with Dinit, elogind, Turnstile, and Dinit-compatib
 
 Boot the official **Arch Linux 2026.08.01 x86-64 ISO** in UEFI mode with Secure Boot disabled. Use 6 GiB or more of RAM and connect the live session to the internet. The launcher expands the stock Arch ISO's temporary writable overlay as needed and installs signed live packages from the August 2 Arch Linux Archive snapshot. Artix is also supported as a live host with the required GTK, Xorg, and disk tools already installed. [Arch Linux Archive](https://wiki.archlinux.org/title/Arch_Linux_Archive)
 
-Provide a local checkout, a signed private release bundle, and the release key's full primary fingerprint from a trusted source.
+The installer requires a signed release bundle. Build one using the steps below or obtain a prebuilt bundle from a trusted release builder. The checkout uses `./bundle` by default. To switch releases, point `DIBUNTU_BUNDLE` at another bundle directory and set `DIBUNTU_SIGNER` to that builder’s full primary key fingerprint from a trusted source.
 
 ```bash
 export DIBUNTU_BUNDLE=/path/to/private/bundle
