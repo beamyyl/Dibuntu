@@ -31,9 +31,8 @@ if [[ $ID == arch && $(df -B1 --output=avail / | tail -1) -lt $((3 * 1024**3)) ]
     }
     mount -o remount,size=4G "$cow"
 fi
-[[ $(df -B1 --output=avail / | tail -1) -ge $((3 * 1024**3)) &&
-   $(df -B1 --output=avail "$work" | tail -1) -ge $((256 * 1024**2)) ]] || {
-    echo 'The live session needs 3 GiB of writable space and 256 MiB in /run.' >&2; exit 1;
+[[ $(df -B1 --output=avail / | tail -1) -ge $((3 * 1024**3)) ]] || {
+    echo 'The live session needs 3 GiB of writable space for Pacman.' >&2; exit 1;
 }
 probe() { curl --fail --silent --show-error --location --retry 2 --max-time 25 -o /dev/null "$1"; }
 probe https://archive.ubuntu.com/ubuntu/dists/stonking/InRelease
@@ -47,12 +46,10 @@ if [[ $ID == arch ]]; then
         pacman-key --init
     fi
     pacman-key --populate archlinux
-    mkdir -p "$work/packages"
-    pacman --cachedir "$work/packages" -Syu --needed --noconfirm \
+    pacman -Syu --needed --noconfirm \
         xorg-server xorg-xinit xorg-xauth xorg-setxkbmap xkeyboard-config \
         xf86-input-libinput openbox gtk4 python python-gobject gparted debootstrap \
         libarchive dosfstools e2fsprogs efibootmgr noto-fonts adwaita-icon-theme
-    rm -rf -- "$work/packages"
 fi
 for tool in python bsdtar xinit Xorg xauth mcookie fgconsole openbox dbus-run-session setxkbmap gparted \
     debootstrap sfdisk parted lsblk blkid unshare findmnt mount umount udevadm \
