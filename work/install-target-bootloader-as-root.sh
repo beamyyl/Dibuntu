@@ -16,7 +16,6 @@ if [[ ${DIBUNTU_NVRAM:-yes} == yes ]]; then
     part_number=$(lsblk -dnro PARTN "$esp_dev")
     [[ -n $disk_name && $part_number =~ ^[0-9]+$ ]]
     old_order=$(efibootmgr | awk -F': ' '/^BootOrder:/{print $2; exit}')
-    [[ -n $old_order ]]
 fi
 
 # Isolate the target's /run so package scripts cannot see host services.

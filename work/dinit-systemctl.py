@@ -12,7 +12,7 @@ import sys
 import tempfile
 
 NATIVE = {
-    "gdm3": "gdm", "display-manager": "gdm", "gdm": "gdm",
+    "gdm3": "gdm", "display-manager": "gdm", "gdm": "gdm", "sddm": "sddm", "lightdm": "lightdm",
     "systemd-logind": "elogind", "systemd-udevd": "udevd",
     "dbus-broker": "dbus", "polkit": "polkitd",
     "snapd.session-agent.socket": "snapd.session-agent",

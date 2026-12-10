@@ -15,30 +15,22 @@ ln -sfn "$original" "$root/usr/local/lib/dinitbuntu/systemctl-offline"
 ln -sfn ../local/lib/dinitbuntu/systemctl "$root/usr/bin/systemctl"
 printf 'post-invoke=/usr/local/lib/dinitbuntu/systemctl dpkg-sync\n' > "$root/etc/dpkg/dpkg.cfg.d/90-dinitbuntu-services"
 chroot "$root" /usr/local/lib/dinitbuntu/systemctl dpkg-baseline
-if ! grep -Fxq 'waits-for.d = boot.d' "$root/etc/dinit.d/system-services"; then
-    printf '\nwaits-for.d = boot.d\n' >> "$root/etc/dinit.d/system-services"
-fi
-
 # The aggregate starts and orders services. Its members can be stopped or
 # restarted independently without taking down the boot target.
-sed -i -E 's/^([[:space:]]*)depends-on[[:space:]]*[:=]/\1waits-for =/' \
-    "$root/etc/dinit.d/system-services"
+sed -i -E '/^waits-for\.d = boot\.d$/d; s/^([[:space:]]*)depends-on[[:space:]]*[:=]/\1waits-for =/;
+    /^waits-for = (gdm|sddm|lightdm)$/d' "$root/etc/dinit.d/system-services"
 
 # Agetty owns a real VT and remains callable under Ubuntu's getty@ names.
 cat > "$root/etc/dinit.d/getty" <<'SERVICE'
 type = process
 command = /usr/sbin/agetty --noreset --noclear $1 linux
 restart = true
-depends-on = user-sessions
+depends-on = local.target
 SERVICE
 for group in boot system-services; do
     [[ -f "$root/etc/dinit.d/$group" ]] || continue
     sed -i -E 's/^(depends-on|waits-for) = tty2$/\1 = getty@tty2/' "$root/etc/dinit.d/$group"
 done
-if [[ -f "$root/usr/lib/dinit/tty1-fallback" ]]; then
-    sed -i 's/start --no-wait tty1$/start --no-wait getty@tty1/' "$root/usr/lib/dinit/tty1-fallback"
-fi
-sed -i 's/is-started tty1;/is-started getty@tty1;/' "$root/usr/lib/dinit/gdm"
 for old in tty1 tty2 getty@tty1 getty@tty2; do
     if [[ -f "$root/etc/dinit.d/$old" ]]; then
         unlink "$root/etc/dinit.d/$old"
@@ -59,9 +51,8 @@ ln -sfn ../bin/shutdown "$root/usr/sbin/shutdown"
 for action in halt poweroff reboot; do
     ln -sfn shutdown "$root/usr/bin/$action"
 done
-chroot "$root" dpkg-divert --quiet --local --rename --add /usr/bin/loginctl
-install -m 0755 /usr/bin/loginctl "$root/usr/bin/loginctl"
+if [[ -x "$root/usr/lib/dinit/loginctl" ]]; then
+    chroot "$root" dpkg-divert --quiet --local --rename --add /usr/bin/loginctl
+    ln -sfn ../lib/dinit/loginctl "$root/usr/bin/loginctl"
+fi
 install -m 0755 "$assets/dinit-shutdown-hook" "$root/etc/dinit/shutdown-hook"
-
-# Chroot shells can inherit the host terminal type.
-install -Dm0644 /usr/share/terminfo/x/xterm-kitty "$root/usr/share/terminfo/x/xterm-kitty"

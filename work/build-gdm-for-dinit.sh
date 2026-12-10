@@ -2,10 +2,18 @@
 set -Eeuo pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-[[ $EUID == 0 && $(readlink /sbin/init) == /usr/bin/dinit-init &&
-   -f /etc/dinit.d/gdm ]] || {
-    echo 'Expected a dinitbuntu installation.' >&2; exit 1;
+output=${1:?Pass the private bundle directory}
+assets=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../packaging" && pwd)
+source /etc/os-release
+[[ $EUID == 0 && $ID == ubuntu && $VERSION_CODENAME == stonking &&
+   $(dpkg --print-architecture) == amd64 ]] || {
+    echo 'Build inside a clean amd64 Ubuntu 26.10 environment.' >&2; exit 1;
 }
+output=$(realpath -e -- "$output")
+[[ -d $output && ! -e $output/apt ]] || {
+    echo 'Use a fresh bundle directory for each compatibility build.' >&2; exit 1;
+}
+owner=$(stat -c '%u:%g' "$output")
 export DEBIAN_FRONTEND=noninteractive
 build_dir=$(mktemp -d /var/tmp/dinitbuntu-gdm.XXXXXXXX)
 trap 'rm -rf -- "$build_dir"' EXIT
@@ -18,9 +26,15 @@ chmod 0755 "$build_dir"
 source_list=$(mktemp /tmp/dinitbuntu-gdm-sources.XXXXXXXX)
 trap 'rm -f -- "$source_list"; rm -rf -- "$build_dir"' EXIT
 chmod 0644 "$source_list"
-awk '$1 == "deb" {print; if ($4 == "main") print "deb-src", $2, $3, "main"}' \
-    /etc/apt/sources.list > "$source_list"
-apt_options=(-o "Dir::Etc::sourcelist=$source_list" -o Acquire::Retries=3)
+cat > "$source_list" <<'SOURCES'
+deb https://archive.ubuntu.com/ubuntu stonking main restricted universe multiverse
+deb https://archive.ubuntu.com/ubuntu stonking-updates main restricted universe multiverse
+deb https://security.ubuntu.com/ubuntu stonking-security main restricted universe multiverse
+deb-src https://archive.ubuntu.com/ubuntu stonking main
+deb-src https://archive.ubuntu.com/ubuntu stonking-updates main
+deb-src https://security.ubuntu.com/ubuntu stonking-security main
+SOURCES
+apt_options=(-o "Dir::Etc::sourcelist=$source_list" -o Dir::Etc::sourceparts=- -o Acquire::Retries=3)
 for attempt in 1 2 3; do
     if apt-get "${apt_options[@]}" update --error-on=any --no-list-cleanup; then
         break
@@ -30,78 +44,68 @@ for attempt in 1 2 3; do
 done
 # Use the current archive build, including security updates. Old installed
 # versions can disappear from the archive's signed source index.
-binary_version=$(apt-cache policy gdm3 | awk '/Candidate:/ {print $2}')
-source_version=$(apt-cache show "gdm3=$binary_version" | sed -nE 's/^Source: [^ ]+ \(([^)]+)\)$/\1/p')
+binary_version=$(apt-cache "${apt_options[@]}" policy gdm3 | awk '/Candidate:/ {print $2}')
+source_version=$(apt-cache "${apt_options[@]}" show "gdm3=$binary_version" | sed -nE 's/^Source: [^ ]+ \(([^)]+)\)$/\1/p')
 source_version=${source_version:-$binary_version}
-[[ $source_version == 51.* ]] || {
+[[ $source_version == 51[.~]* ]] || {
     echo "Expected GDM 51, found $source_version." >&2; exit 1;
 }
-apt-get "${apt_options[@]}" --no-remove install -y dbus
-build_record=/var/lib/dinitbuntu/gdm-vt1.sha256
-if [[ $(dpkg-query -W -f='${Version}' gdm3) != "$binary_version" ||
-      ! -f $build_record ]] || ! sha256sum --status -c "$build_record"; then
-    apt-get "${apt_options[@]}" --no-remove install -y build-essential dpkg-dev fakeroot
-    apt-get "${apt_options[@]}" --only-source --no-remove build-dep -y "gdm3=$source_version"
+version="${source_version}+dibuntu${DIBUNTU_GDM_REVISION:-1}"
+dpkg --validate-version "$version"
+apt-get "${apt_options[@]}" --no-remove install -y build-essential dpkg-dev fakeroot
+apt-get "${apt_options[@]}" --only-source --no-remove build-dep -y "gdm3=$source_version"
 
-    (
-        cd "$build_dir"
-        "${build_as[@]}" apt-get "${apt_options[@]}" source --only-source "gdm3=$source_version"
-        cd gdm3-*
-        # Keep Ubuntu's libsystemd client ABI and package layout. Enable GDM's
-        # upstream preallocated-account path for elogind without systemd-userdbd.
-        userdb_detection="have_userdb = libsystemd_dep.version().version_compare('>= 257')"
-        grep -Fq "$userdb_detection" meson.build || {
-            echo 'GDM userdb detection changed. Review meson.build before building.' >&2; exit 1;
-        }
-        "${build_as[@]}" sed -i "s/$userdb_detection/have_userdb = false/" meson.build
-        "${build_as[@]}" env DEB_BUILD_OPTIONS=nocheck dpkg-buildpackage -b -us -uc
-    )
+(
+    cd "$build_dir"
+    "${build_as[@]}" apt-get "${apt_options[@]}" source --only-source "gdm3=$source_version"
+    cd gdm3-*/
+    userdb_detection="have_userdb = libsystemd_dep.version().version_compare('>= 257')"
+    grep -Fxq "$userdb_detection" < <(sed 's/^[[:space:]]*//' meson.build) || {
+        echo 'GDM userdb detection changed. Review meson.build before building.' >&2; exit 1;
+    }
+    "${build_as[@]}" sed -i "s/$userdb_detection/have_userdb = false/" meson.build
+    date=$(LC_ALL=C date -R)
+    "${build_as[@]}" sed -i "1i gdm3 ($version) stonking; urgency=medium\\n\\n  * Use preallocated greeter accounts under elogind.\\n\\n -- Dibuntu Release Build <release@dibuntu.invalid>  $date\\n" debian/changelog
+    "${build_as[@]}" env DEB_BUILD_OPTIONS=nocheck dpkg-buildpackage -b -us -uc
+)
 
-    gdm_deb="$build_dir/gdm3_${binary_version#*:}_$(dpkg --print-architecture).deb"
-    [[ -f $gdm_deb ]] || { echo "Expected built package at $gdm_deb." >&2; exit 1; }
-    if [[ $(dpkg-query -W -f='${Version}' gdm3) == "$binary_version" ]]; then
-        # APT can classify a local replacement of the same version as a
-        # downgrade. Its version-matched dependencies are already installed.
-        dpkg -i "$gdm_deb"
-    else
-        apt-get "${apt_options[@]}" --no-remove install -y "$gdm_deb"
-    fi
-    install -d /var/lib/dinitbuntu
-    sha256sum /usr/sbin/gdm3 /usr/libexec/gdm-session-worker > "$build_record"
-fi
-systemd-sysusers /etc/sysusers.d/gdm-greeter.conf
+pool="$build_dir/apt/pool"
+install -d "$pool"
+for deb in "$build_dir"/*.deb; do
+    name=$(dpkg-deb -f "$deb" Package)
+    [[ $name == *-dbgsym ]] && continue
+    install -m 0644 "$deb" "$pool/"
+    printf '%s\n' "$name"
+done > "$build_dir/apt/packages.pinned"
 
-# GDM owns VT1 while running. If it is down at the end of boot, open
-# the console there. Keep tty2 available independently for recovery.
-if [[ ! -e /etc/dinit.d/system-services ]]; then
-    install -m 0644 /etc/dinit.d/boot /etc/dinit.d/system-services
-fi
-cat > /etc/dinit.d/tty1 <<'EOF'
-type = process
-command = /sbin/agetty --noclear tty1 linux
-depends-on = user-sessions
-EOF
-cat > /usr/lib/dinit/tty1-fallback <<'EOF'
+alias="$build_dir/alias"
+install -d "$alias/DEBIAN"
+cat > "$alias/DEBIAN/control" <<CONTROL
+Package: gdm
+Version: $version
+Architecture: all
+Maintainer: Dibuntu Release Build <release@dibuntu.invalid>
+Depends: gdm3 (= $version), gnome-session
+Description: GDM and GNOME session integration for Dibuntu
+ Supplies the non-systemd GNOME session worker for Dibuntu.
+CONTROL
+cat > "$alias/DEBIAN/postinst" <<'POSTINST'
 #!/bin/sh
-if ! /usr/bin/dinitctl --quiet --system is-started gdm; then
-    exec /usr/bin/dinitctl --system start --no-wait tty1
+set -e
+if [ "$1" = configure ]; then
+    /usr/lib/dibuntu/configure-gnome
 fi
-EOF
-chmod 0755 /usr/lib/dinit/tty1-fallback
-cat > /etc/dinit.d/tty1-fallback <<'EOF'
-type = scripted
-command = /usr/lib/dinit/tty1-fallback
-depends-on = system-services
-EOF
-cat > /etc/dinit.d/boot <<'EOF'
-type = internal
-depends-on = system-services
-waits-for = tty1-fallback
-EOF
-
-# Keep tty2 available even if the graphical login fails.
-if ! grep -Eq '^[[:space:]]*(depends-on|waits-for)[[:space:]]*[:=][[:space:]]*gdm[[:space:]]*$' /etc/dinit.d/system-services; then
-    printf '\nwaits-for = gdm\n' >> /etc/dinit.d/system-services
-fi
-dinit-check -s -d /etc/dinit.d boot
-echo 'GDM is enabled for the next boot.'
+POSTINST
+chmod 0755 "$alias/DEBIAN/postinst"
+install -Dm0755 "$assets/configure-gnome" "$alias/usr/lib/dibuntu/configure-gnome"
+install -d "$alias/usr/share/dibuntu-gnome"
+install -m 0755 "$assets/../work/artix-pkgs/gnome-session-sysvinit/usr/lib/"gnome-session-* \
+    "$alias/usr/share/dibuntu-gnome/"
+dpkg-deb --root-owner-group --build "$alias" "$pool/gdm_${version#*:}_all.deb"
+printf 'gdm\n' >> "$build_dir/apt/packages.pinned"
+sort -u -o "$build_dir/apt/packages.pinned" "$build_dir/apt/packages.pinned"
+for required in gdm gdm3 libgdm1; do
+    grep -Fxq "$required" "$build_dir/apt/packages.pinned"
+done
+chown -R -- "$owner" "$build_dir/apt"
+mv -T -- "$build_dir/apt" "$output/apt"

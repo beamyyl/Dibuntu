@@ -1,0 +1,24 @@
+#!/bin/sh
+set -eu
+
+manager=$1
+case "$manager" in
+    gdm)
+        /usr/share/gdm/generate-config
+        # Release VT1 before taking over a running session.
+        for service in sddm lightdm getty@tty1; do
+            if dinitctl --quiet --system is-started "$service"; then
+                dinitctl --system stop "$service"
+            fi
+        done
+        exec /usr/sbin/gdm3 ;;
+    sddm|lightdm)
+        if [ -L /etc/dinit.d/boot.d/gdm ] || dinitctl --quiet --system is-started gdm; then
+            exit 0
+        fi
+        case "$manager" in
+            sddm) exec /usr/bin/sddm ;;
+            lightdm) exec /usr/sbin/lightdm ;;
+        esac ;;
+esac
+exit 2

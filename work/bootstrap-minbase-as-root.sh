@@ -13,5 +13,9 @@ if find "$TARGET" -mindepth 1 -maxdepth 1 -print -quit | grep -q .; then
     echo "Refusing to overwrite non-empty target: $TARGET" >&2
     exit 1
 fi
-exec debootstrap --variant=minbase --arch=amd64 --keyring="$KEYRING" \
-    stonking "$TARGET" https://archive.ubuntu.com/ubuntu/
+# Older releases of debootstrap may not have the stonking alias yet.
+scripts=${DEBOOTSTRAP_DIR:-/usr/share/debootstrap}/scripts
+script="$scripts/stonking"
+if [[ ! -r $script ]]; then script="$scripts/gutsy"; fi
+exec debootstrap --variant=minbase --arch=amd64 --include=ca-certificates,ubuntu-keyring --keyring="$KEYRING" \
+    stonking "$TARGET" https://archive.ubuntu.com/ubuntu/ "$script"

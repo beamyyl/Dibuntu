@@ -11,3 +11,5 @@ __pycache__/
 
 /work/artix-pkgs/gnome-session-sysvinit/.BUILDINFO
 /work/artix-pkgs/gnome-session-sysvinit/.MTREE
+
+/bundle/

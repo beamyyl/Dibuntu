@@ -1,0 +1,7 @@
+#!/bin/sh
+# XDG session startup for all graphical profiles. Turnstile owns the user bus.
+dinitctl --user setenv "DISPLAY=${DISPLAY:-}" "WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-}" \
+    "XAUTHORITY=${XAUTHORITY:-}" "XDG_CURRENT_DESKTOP=${XDG_CURRENT_DESKTOP:-}" \
+    "XDG_SESSION_TYPE=${XDG_SESSION_TYPE:-}"
+dinitctl --user start --no-wait pipewire-pulse
+dinitctl --user start --no-wait wireplumber

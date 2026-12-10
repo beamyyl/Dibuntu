@@ -14,7 +14,6 @@ in_target() {
 [[ $EUID -eq 0 ]] || { echo 'Run this script with sudo.' >&2; exit 1; }
 mountpoint -q "$BASE" || { echo "Target partition is not mounted at $BASE" >&2; exit 1; }
 [[ -x "$ROOT/usr/bin/apt-get" && -x "$ROOT/usr/bin/dpkg" ]] || { echo "Ubuntu root not found at $ROOT" >&2; exit 1; }
-[[ -d "$ASSETS/artix-pkgs/gnome-session-sysvinit/usr/lib" ]] || { echo 'GNOME session helper files are missing.' >&2; exit 1; }
 SNAP_PKG="$ASSETS/snapd-dinit-ubuntu.pkg.tar.zst"
 [[ -r "$SNAP_PKG" ]] || { echo "Snap Dinit package is missing: $SNAP_PKG" >&2; exit 1; }
 command -v bsdtar >/dev/null || { echo 'bsdtar is needed to extract the prepared Snap Dinit package.' >&2; exit 1; }
@@ -62,31 +61,23 @@ bsdtar -xpf "$SNAP_PKG" -C "$ROOT" --no-same-owner etc/dinit.d
 in_target "$ROOT" /usr/bin/apt-mark hold snapd
 bash "$ASSETS/install-snapd-runtime.sh" "$ROOT"
 
-echo '[3/7] Copying Dinit, elogind, Turnstile Dinit support, and Artix GNOME helpers...'
-install -d "$ROOT/usr/bin" "$ROOT/usr/lib/elogind" "$ROOT/usr/lib/security" \
-    "$ROOT/usr/lib/turnstile" "$ROOT/usr/share/dbus-1/system-services" \
-    "$ROOT/usr/share/dbus-1/system.d" "$ROOT/usr/share/polkit-1/actions" \
-    "$ROOT/usr/lib/dinit/pre" "$ROOT/usr/lib/x86_64-linux-gnu/security" \
-    "$ROOT/etc/dinit.d" "$ROOT/etc/sysusers.d" \
-    "$ROOT/etc/tmpfiles.d" "$ROOT/etc/turnstile/backend" \
-    "$ROOT/usr/lib/dinit.d/user/boot.d" "$ROOT/var/log/dinit"
-for bin in dinit dinitctl dinit-check dinit-monitor; do install -m 0755 "/usr/bin/$bin" "$ROOT/usr/bin/$bin"; done
-install -m 0755 /usr/lib/elogind/elogind "$ROOT/usr/lib/elogind/elogind"
-elogind_lib=$(ldd /usr/lib/elogind/elogind | awk '$1 ~ /^libelogind-shared-/ {print $3}')
-install -m 0755 "$elogind_lib" "$ROOT/usr/lib/elogind/"
-install -m 0755 /usr/lib/dinit/dbus-wait-for "$ROOT/usr/lib/dinit/dbus-wait-for"
-elogind_client=$(readlink -f /usr/lib/libelogind.so.0)
-install -m 0755 "$elogind_client" "$ROOT/usr/lib/"
-ln -sfn "${elogind_client##*/}" "$ROOT/usr/lib/libelogind.so.0"
-install -m 0644 /usr/lib/security/pam_elogind.so "$ROOT/usr/lib/x86_64-linux-gnu/security/pam_elogind.so"
-install -m 0644 /usr/share/dbus-1/system-services/org.freedesktop.login1.service "$ROOT/usr/share/dbus-1/system-services/"
-install -m 0644 /usr/share/dbus-1/system.d/org.freedesktop.login1.conf "$ROOT/usr/share/dbus-1/system.d/"
-install -m 0644 /usr/share/polkit-1/actions/org.freedesktop.login1.policy "$ROOT/usr/share/polkit-1/actions/"
-install -m 0755 /usr/bin/turnstiled "$ROOT/usr/bin/turnstiled"
-install -m 0755 /usr/lib/turnstile/dinit "$ROOT/usr/lib/turnstile/dinit"
-install -m 0644 /etc/turnstile/backend/dinit.conf "$ROOT/etc/turnstile/backend/dinit.conf"
+echo '[3/7] Installing the verified Dinit, elogind, and Turnstile payloads...'
+for component in dinit elogind turnstile; do
+    bsdtar -xpf "${DIBUNTU_VERIFIED_BUNDLE:?}/$component.tar.zst" --no-same-owner -C "$ROOT"
+done
+install -d "$ROOT/usr/lib/dinit/pre" "$ROOT/etc/dinit.d" "$ROOT/etc/sysusers.d" \
+    "$ROOT/etc/tmpfiles.d" "$ROOT/usr/lib/dinit.d/user/boot.d" "$ROOT/var/log/dinit"
+in_target "$ROOT" /sbin/ldconfig
+for binary in /usr/bin/dinit /usr/lib/elogind/elogind /usr/bin/turnstiled; do
+    dependencies=$(in_target "$ROOT" /usr/bin/ldd "$binary")
+    if grep -Fq 'not found' <<<"$dependencies"; then
+        printf '%s\n' "$dependencies" >&2
+        echo "The target runtime dependencies for $binary are incomplete." >&2
+        exit 1
+    fi
+done
 
-echo '[4/7] Applying Dinit service and GNOME compatibility configuration...'
+echo '[4/7] Applying Dinit service configuration...'
 install -d "$ROOT/usr/lib/x86_64-linux-gnu/security"
 cat >"$ROOT/usr/bin/dinit-init" <<'EOF'
 #!/bin/sh
@@ -236,6 +227,7 @@ EOF
 cat >"$ROOT/etc/dinit.d/user-sessions" <<'EOF'
 type = scripted
 command = /usr/lib/dinit/enable-user-sessions
+depends-on = filesystems
 depends-on = tmpfiles
 depends-on = local.target
 EOF
@@ -251,9 +243,22 @@ cat >"$ROOT/etc/dinit.d/network.target" <<'EOF'
 type = internal
 depends-on = NetworkManager
 EOF
+cat >"$ROOT/usr/lib/dinit/mount-filesystems" <<'EOF'
+#!/bin/sh
+set -e
+mount -a
+swapon -a
+EOF
+chmod 0755 "$ROOT/usr/lib/dinit/mount-filesystems"
+cat >"$ROOT/etc/dinit.d/filesystems" <<'EOF'
+type = scripted
+command = /usr/lib/dinit/mount-filesystems
+depends-on = remount-root-rw
+depends-on = udev-trigger
+EOF
 cat >"$ROOT/etc/dinit.d/login.target" <<'EOF'
 type = internal
-depends-on = gdm
+depends-on = user-sessions
 EOF
 cat >"$ROOT/etc/turnstile/turnstiled.conf" <<'EOF'
 backend=dinit
@@ -261,7 +266,9 @@ manage_rundir=no
 export_dbus_address=yes
 EOF
 
-# Make the login bus activate elogind rather than systemd's login manager.
+# Keep Ubuntu's package upgrades from replacing the elogind activation file.
+in_target "$ROOT" /usr/bin/dpkg-divert --quiet --local --rename --add \
+    /usr/share/dbus-1/system-services/org.freedesktop.login1.service
 cat >"$ROOT/usr/share/dbus-1/system-services/org.freedesktop.login1.service" <<'EOF'
 [D-BUS Service]
 Name=org.freedesktop.login1
@@ -283,10 +290,24 @@ echo '[5/7] Setting up locale, host identity, root filesystem entry, and user...
 printf 'en_US.UTF-8 UTF-8\n' >"$ROOT/etc/locale.gen"
 in_target "$ROOT" /usr/sbin/locale-gen
 printf 'LANG=en_US.UTF-8\n' >"$ROOT/etc/default/locale"
-printf 'dibuntu\n' >"$ROOT/etc/hostname"
-cat >"$ROOT/etc/hosts" <<'EOF'
+hostname=${DIBUNTU_HOSTNAME:-dibuntu}
+printf '%s\n' "$hostname" >"$ROOT/etc/hostname"
+timezone=${DIBUNTU_TIMEZONE:-Etc/UTC}
+ln -snf "/usr/share/zoneinfo/$timezone" "$ROOT/etc/localtime"
+printf '%s\n' "$timezone" >"$ROOT/etc/timezone"
+printf 'XKBMODEL="pc105"\nXKBLAYOUT="%s"\nXKBVARIANT=""\nXKBOPTIONS=""\n' \
+    "${DIBUNTU_KEYBOARD:-us}" >"$ROOT/etc/default/keyboard"
+install -d "$ROOT/etc/X11/xorg.conf.d"
+cat > "$ROOT/etc/X11/xorg.conf.d/90-dibuntu-keyboard.conf" <<EOF
+Section "InputClass"
+    Identifier "Dibuntu keyboard"
+    MatchIsKeyboard "on"
+    Option "XkbLayout" "${DIBUNTU_KEYBOARD:-us}"
+EndSection
+EOF
+cat >"$ROOT/etc/hosts" <<EOF
 127.0.0.1 localhost
-127.0.1.1 dibuntu
+127.0.1.1 $hostname
 ::1 localhost ip6-localhost ip6-loopback
 EOF
 source_dev=$(findmnt -rn -o SOURCE --mountpoint "$BASE")
@@ -330,6 +351,7 @@ echo '[7/7] Switching the target init to Dinit and checking installed packages..
 ln -sfn /usr/bin/dinit-init "$BASE/sbin/init"
 mkdir -p "$BASE/etc/dinit.d/boot.d"
 in_target "$BASE" /usr/bin/systemd-sysusers
+mv -- "$BASE/etc/dinit.d/boot" "$BASE/etc/dinit.d/system-services"
 bash "$ASSETS/prepare-desktop-as-root.sh" "$BASE"
 in_target "$BASE" /usr/bin/snap help >/dev/null
 in_target "$BASE" /usr/bin/dinit-check -d /etc/dinit.d -s boot
@@ -339,5 +361,12 @@ if [[ -n $audit ]]; then
     echo 'dpkg reports unfinished package configuration.' >&2
     exit 1
 fi
-printf '\nSet the login password for %s.\n' "$account"
-in_target "$BASE" /usr/bin/passwd "$account"
+if [[ ${DIBUNTU_PASSWORD_STDIN:-no} == yes ]]; then
+    set +x
+    IFS= read -r password
+    printf '%s:%s\n' "$account" "$password" | in_target "$BASE" /usr/sbin/chpasswd
+    unset password
+else
+    printf '\nSet the login password for %s.\n' "$account"
+    in_target "$BASE" /usr/bin/passwd "$account"
+fi
