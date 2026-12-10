@@ -1,3 +1,5 @@
+disclaimer: fully made with ai
+
 # Dibuntu
 
 Dibuntu installs Ubuntu 26.10 with Dinit, elogind, Turnstile, and Dinit-compatible Snap. Choose GNOME with GDM, KDE Plasma with SDDM, or Xfce with LightDM.
