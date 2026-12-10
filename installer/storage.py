@@ -123,8 +123,6 @@ def discover():
     disks = {}
     cmdline = Path("/proc/cmdline").read_text().split()
     live_labels = {arg.partition("=")[2].strip('"') for arg in cmdline if arg.startswith("archisolabel=")}
-    # Retain this protection on Arch ISO boots that release bootmnt after copying to RAM.
-    live_labels.add("ARCH_202608")
     for node in nodes:
         if node["type"] != "disk":
             continue
@@ -135,6 +133,8 @@ def discover():
                       or item["maj:min"] in used or any(item["mountpoints"] or [])
                       or item["uuid"] in active_uuids or item["fstype"] == "iso9660"
                       or item["label"] in live_labels
+                      # Official ISO labels remain identifiable after copy-to-RAM boots.
+                      or re.fullmatch(r"ARCH_[0-9]{6}", item["label"] or "")
                       or any(Path("/sys/class/block", item["kname"], "holders").iterdir())
                       for item in descendants(node))
         free = ()

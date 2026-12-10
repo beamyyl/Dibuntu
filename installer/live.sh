@@ -6,13 +6,12 @@ here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
     echo 'Start the x86-64 live ISO in UEFI mode.' >&2; exit 1;
 }
 source /etc/os-release
-archive=https://archive.archlinux.org/repos/2026/08/02
 if [[ $ID == arch ]]; then
-    [[ $(cat /run/archiso/bootmnt/arch/version 2>/dev/null || :) == 2026.08.01 ]] || {
-        echo 'Boot the official Arch Linux 2026.08.01 ISO.' >&2; exit 1;
+    [[ -r /run/archiso/bootmnt/arch/version || -d /run/archiso/cowspace ]] || {
+        echo 'Boot an official Arch Linux ISO.' >&2; exit 1;
     }
 elif [[ $ID != artix ]]; then
-    echo 'Use the supported Arch ISO or an Artix live session.' >&2; exit 1
+    echo 'Use an official Arch Linux ISO or an Artix live session.' >&2; exit 1
 fi
 
 for variable in /sys/firmware/efi/efivars/SecureBoot-*; do
@@ -44,21 +43,12 @@ probe https://security.ubuntu.com/ubuntu/dists/stonking-security/InRelease
 "$here/../work/verify-bundle.sh" "$work/bundle"
 export DIBUNTU_VERIFIED_BUNDLE="$work/bundle"
 if [[ $ID == arch ]]; then
-    curl --fail --silent --show-error --location --head --retry 2 --max-time 25 \
-        "$archive/extra/os/x86_64/extra.db" >/dev/null
-    for repo in core extra; do
-        printf '[%s]\nServer = %s/\$repo/os/\$arch\n' "$repo" "$archive"
-    done > "$work/repos"
-    {
-        printf '[options]\nArchitecture = x86_64\nSigLevel = Required DatabaseOptional\n'
-        cat "$work/repos"
-    } > "$work/pacman.conf"
     if [[ ! -e /etc/pacman.d/gnupg/pubring.gpg && ! -e /etc/pacman.d/gnupg/pubring.kbx ]]; then
         pacman-key --init
     fi
     pacman-key --populate archlinux
     mkdir -p "$work/packages"
-    pacman --config "$work/pacman.conf" --cachedir "$work/packages" -Syu --needed --noconfirm \
+    pacman --cachedir "$work/packages" -Syu --needed --noconfirm \
         xorg-server xorg-xinit xorg-xauth xorg-setxkbmap xkeyboard-config \
         xf86-input-libinput openbox gtk4 python python-gobject gparted debootstrap \
         libarchive dosfstools e2fsprogs efibootmgr noto-fonts adwaita-icon-theme
