@@ -6,13 +6,13 @@ Dibuntu installs Ubuntu 26.10 with Dinit, elogind, Turnstile, and Dinit-compatib
 
 Boot the official **Arch Linux 2026.08.01 x86-64 ISO** in UEFI mode with Secure Boot disabled. Use 6 GiB or more of RAM and connect the live session to the internet. The launcher expands the stock Arch ISO's temporary writable overlay as needed and installs signed live packages from the August 2 Arch Linux Archive snapshot. Artix is also supported as a live host with the required GTK, Xorg, and disk tools already installed. [Arch Linux Archive](https://wiki.archlinux.org/title/Arch_Linux_Archive)
 
-The installer requires a signed release bundle. Build one using the steps below or obtain a prebuilt bundle from a trusted release builder. The checkout uses `./bundle` by default. To switch releases, point `DIBUNTU_BUNDLE` at another bundle directory and set `DIBUNTU_SIGNER` to that builder’s full primary key fingerprint from a trusted source.
+Run from the checkout. The signed bundle in `./bundle` and its trusted public key fingerprint are included.
 
 ```bash
-export DIBUNTU_BUNDLE=/path/to/private/bundle
-export DIBUNTU_SIGNER=FULL_PRIMARY_FINGERPRINT
 ./install.sh
 ```
+
+To select another signed bundle, set `DIBUNTU_BUNDLE` to its directory. If it uses a different signing key, set `DIBUNTU_SIGNER` to the new key’s full primary fingerprint from a trusted source.
 
 The wizard collects a desktop, storage, keyboard layout, time zone, hostname, and account details. Select an empty ext4 root and a FAT32 EFI System Partition, erase a disk, select one contiguous unallocated GPT extent, or edit the available disks with GParted and assign the resulting partitions. GParted applies its own queued changes when you confirm them in GParted. The wizard shows the mount points and asks separately before it writes a partition table or formats a partition. Root needs at least 32 GiB.
 
@@ -63,7 +63,7 @@ Sign the bundle on a release build machine with `apt-ftparchive`, `bsdtar`, and 
 packaging/sign-bundle.sh /path/to/private/bundle FULL_PRIMARY_FINGERPRINT
 ```
 
-Transfer the checkout and the signed bundle privately before testing. The installer consumes `SHA256SUMS`, `SHA256SUMS.sig`, `release.gpg`, `apt.tar.zst`, and the three runtime archives. The repository ignores a local `bundle/` directory. The Ubuntu archive keyring and Snap port are supplied by the checkout. [Ubuntu keyring source](https://launchpad.net/ubuntu/+source/ubuntu-keyring) · [GNOME session helper source](https://github.com/fulalas/gnome-session-sysvinit)
+Transfer the checkout and the signed bundle privately before testing. The installer consumes `SHA256SUMS`, `SHA256SUMS.sig`, `release.gpg`, `apt.tar.zst`, and the three runtime archives. The checkout includes the signed test bundle. The corresponding build inputs are on the release page. [Arch ISO Test 1](https://github.com/beamyyl/Dibuntu/releases/tag/arch-iso-test-1) The Ubuntu archive keyring and Snap port are supplied by the checkout. [Ubuntu keyring source](https://launchpad.net/ubuntu/+source/ubuntu-keyring) · [GNOME session helper source](https://github.com/fulalas/gnome-session-sysvinit)
 
 ## VM acceptance
 

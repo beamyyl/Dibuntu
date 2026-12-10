@@ -9,8 +9,8 @@ Usage: ./install.sh
        ./install.sh [--no-nvram] TARGET_MOUNT EFI_MOUNT [USERNAME]
        ./install.sh --refresh-apt
 
-Set DIBUNTU_BUNDLE to the private release directory (defaults to ./bundle).
-Set DIBUNTU_SIGNER to the full primary fingerprint of the selected bundle signer.
+Set DIBUNTU_BUNDLE to select another signed bundle directory (defaults to ./bundle).
+Set DIBUNTU_SIGNER to trust a different signer by full primary fingerprint.
 The console command expects an empty mounted ext4 root and a mounted FAT32 ESP.
 HELP
     exit 0
@@ -26,6 +26,9 @@ if [[ ! -d $bundle ]]; then
 fi
 DIBUNTU_BUNDLE=$(realpath -e -- "$bundle")
 export DIBUNTU_BUNDLE
+if [[ -z ${DIBUNTU_SIGNER:-} && -r $repo/packaging/release-fingerprint ]]; then
+    DIBUNTU_SIGNER=$(<"$repo/packaging/release-fingerprint")
+fi
 export DIBUNTU_SIGNER=${DIBUNTU_SIGNER:?Set DIBUNTU_SIGNER to the full primary fingerprint of the selected bundle signer}
 install -d /run/lock
 exec 9>/run/lock/dibuntu-installer.lock

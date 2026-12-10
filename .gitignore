@@ -12,4 +12,11 @@ __pycache__/
 /work/artix-pkgs/gnome-session-sysvinit/.BUILDINFO
 /work/artix-pkgs/gnome-session-sysvinit/.MTREE
 
-/bundle/
+/bundle/*
+!/bundle/apt.tar.zst
+!/bundle/dinit.tar.zst
+!/bundle/elogind.tar.zst
+!/bundle/turnstile.tar.zst
+!/bundle/release.gpg
+!/bundle/SHA256SUMS
+!/bundle/SHA256SUMS.sig
