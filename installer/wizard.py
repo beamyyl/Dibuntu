@@ -392,6 +392,8 @@ class Wizard(Gtk.Application):
             try:
                 with self.logpath.open("w") as output:
                     install(self.plan, account, output)
+            except subprocess.CalledProcessError as error:
+                failure = f"An installation command exited with status {error.returncode}."
             except Exception as error:
                 failure = str(error)
             finally:

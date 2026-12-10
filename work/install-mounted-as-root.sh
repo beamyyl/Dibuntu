@@ -35,8 +35,9 @@ esp_source=$(findmnt -rn -o SOURCE --mountpoint "$DIBUNTU_ESP")
     echo 'Use an empty target and an ESP without an existing EFI/Dibuntu directory.' >&2; exit 1;
 }
 [[ -r "$assets/snapd-dinit-ubuntu.pkg.tar.zst" && -r "$assets/ubuntu-archive-keyring.gpg" ]]
-command -v debootstrap >/dev/null
-command -v bsdtar >/dev/null
+for tool in debootstrap bsdtar hostname; do
+    command -v "$tool" >/dev/null || { echo "Required tool missing: $tool" >&2; exit 1; }
+done
 if [[ $DIBUNTU_NVRAM == yes ]]; then
     efibootmgr >/dev/null
 fi

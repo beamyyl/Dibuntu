@@ -34,7 +34,7 @@ check_gtk() {
 if [[ $ID == arch ]]; then
     live_packages=(
         xorg-server xorg-xinit xorg-xauth xorg-setxkbmap xkeyboard-config
-        xf86-input-libinput openbox gparted debootstrap
+        xf86-input-libinput openbox gparted debootstrap inetutils
         libarchive dosfstools e2fsprogs efibootmgr noto-fonts adwaita-icon-theme
     )
     missing=$(pacman -T "${live_packages[@]}") || [[ $? == 127 ]]
@@ -59,7 +59,7 @@ if [[ $ID == arch ]]; then
     fi
 fi
 for tool in python bsdtar xinit Xorg xauth mcookie fgconsole openbox dbus-run-session setxkbmap gparted \
-    debootstrap sfdisk parted lsblk blkid unshare findmnt mount umount udevadm \
+    debootstrap sfdisk parted lsblk blkid unshare hostname findmnt mount umount udevadm \
     mkfs.ext4 mkfs.fat mkswap efibootmgr chroot; do
     command -v "$tool" >/dev/null || { echo "Required tool missing: $tool" >&2; exit 1; }
 done
