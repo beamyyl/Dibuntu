@@ -41,21 +41,27 @@ probe https://security.ubuntu.com/ubuntu/dists/stonking-security/InRelease
 # Verify the release before changing the live session or opening the wizard.
 "$here/../work/verify-bundle.sh" "$work/bundle"
 export DIBUNTU_VERIFIED_BUNDLE="$work/bundle"
+check_gtk() {
+    python -c 'import gi; gi.require_version("Gtk", "4.0"); from gi.repository import Gtk'
+}
 if [[ $ID == arch ]]; then
     live_packages=(
         xorg-server xorg-xinit xorg-xauth xorg-setxkbmap xkeyboard-config
-        xf86-input-libinput openbox gtk4 python python-gobject gparted debootstrap
+        xf86-input-libinput openbox gparted debootstrap
         libarchive dosfstools e2fsprogs efibootmgr noto-fonts adwaita-icon-theme
     )
     missing=$(pacman -T "${live_packages[@]}") || [[ $? == 127 ]]
-    if [[ -n $missing ]]; then
+    if [[ -n $missing ]] || ! check_gtk >/dev/null 2>&1; then
         if [[ ! -e /etc/pacman.d/gnupg/pubring.gpg && ! -e /etc/pacman.d/gnupg/pubring.kbx ]]; then
             pacman-key --init
         fi
         pacman-key --populate archlinux
-        mapfile -t missing_packages <<< "$missing"
-        # This transaction is for the disposable Arch ISO session.
-        pacman -Sy --needed --noconfirm "${missing_packages[@]}"
+        # The GUI stack needs matching packages when the live ISO's libraries are older.
+        packages=(glib2 python python-gobject gtk4)
+        # Older ISOs still have libssl.so.3 in openssl. Update its owner when openssl-3 is installed.
+        packages+=(openssl)
+        if [[ -n $missing ]]; then mapfile -t -O "${#packages[@]}" packages <<< "$missing"; fi
+        pacman -Sy --needed --noconfirm "${packages[@]}"
     fi
 fi
 for tool in python bsdtar xinit Xorg xauth mcookie fgconsole openbox dbus-run-session setxkbmap gparted \
@@ -64,7 +70,7 @@ for tool in python bsdtar xinit Xorg xauth mcookie fgconsole openbox dbus-run-se
     command -v "$tool" >/dev/null || { echo "Required tool missing: $tool" >&2; exit 1; }
 done
 efibootmgr >/dev/null
-python -c 'import gi; gi.require_version("Gtk", "4.0"); from gi.repository import Gtk'
+check_gtk
 unset DISPLAY WAYLAND_DISPLAY
 export XDG_SESSION_TYPE=x11 GDK_BACKEND=x11 GSK_RENDERER=cairo
 export XAUTHORITY="$work/Xauthority"
