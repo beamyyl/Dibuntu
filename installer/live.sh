@@ -42,14 +42,21 @@ probe https://security.ubuntu.com/ubuntu/dists/stonking-security/InRelease
 "$here/../work/verify-bundle.sh" "$work/bundle"
 export DIBUNTU_VERIFIED_BUNDLE="$work/bundle"
 if [[ $ID == arch ]]; then
-    if [[ ! -e /etc/pacman.d/gnupg/pubring.gpg && ! -e /etc/pacman.d/gnupg/pubring.kbx ]]; then
-        pacman-key --init
-    fi
-    pacman-key --populate archlinux
-    pacman -Syu --needed --noconfirm \
-        xorg-server xorg-xinit xorg-xauth xorg-setxkbmap xkeyboard-config \
-        xf86-input-libinput openbox gtk4 python python-gobject gparted debootstrap \
+    live_packages=(
+        xorg-server xorg-xinit xorg-xauth xorg-setxkbmap xkeyboard-config
+        xf86-input-libinput openbox gtk4 python python-gobject gparted debootstrap
         libarchive dosfstools e2fsprogs efibootmgr noto-fonts adwaita-icon-theme
+    )
+    missing=$(pacman -T "${live_packages[@]}") || [[ $? == 127 ]]
+    if [[ -n $missing ]]; then
+        if [[ ! -e /etc/pacman.d/gnupg/pubring.gpg && ! -e /etc/pacman.d/gnupg/pubring.kbx ]]; then
+            pacman-key --init
+        fi
+        pacman-key --populate archlinux
+        mapfile -t missing_packages <<< "$missing"
+        # This transaction is for the disposable Arch ISO session.
+        pacman -Sy --needed --noconfirm "${missing_packages[@]}"
+    fi
 fi
 for tool in python bsdtar xinit Xorg xauth mcookie fgconsole openbox dbus-run-session setxkbmap gparted \
     debootstrap sfdisk parted lsblk blkid unshare findmnt mount umount udevadm \
