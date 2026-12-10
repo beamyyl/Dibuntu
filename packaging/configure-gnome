@@ -3,6 +3,8 @@ set -Eeuo pipefail
 
 helpers=/usr/share/dibuntu-gnome
 
+install -d /etc/sysusers.d /etc/tmpfiles.d
+
 cat > "/etc/sysusers.d/gdm-greeter.conf" <<'EOF'
 u gdm-greeter - "GDM Greeter" /run/gdm3/home/gdm-greeter /usr/sbin/nologin
 m gdm-greeter gdm
