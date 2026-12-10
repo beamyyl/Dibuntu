@@ -21,19 +21,6 @@ for variable in /sys/firmware/efi/efivars/SecureBoot-*; do
 done
 work=$(mktemp -d /run/dibuntu-live.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
-# Stock archiso starts with a 256 MiB overlay. Raise its limit without
-# allocating RAM up front or touching a physical disk.
-if [[ $ID == arch && $(df -B1 --output=avail / | tail -1) -lt $((3 * 1024**3)) ]]; then
-    cow=/run/archiso/cowspace
-    [[ $(findmnt -rn -o FSTYPE --mountpoint "$cow") == tmpfs ]] || {
-        echo 'Could not find the Arch ISO writable overlay at /run/archiso/cowspace.' >&2
-        exit 1
-    }
-    mount -o remount,size=4G "$cow"
-fi
-[[ $(df -B1 --output=avail / | tail -1) -ge $((3 * 1024**3)) ]] || {
-    echo 'The live session needs 3 GiB of writable space for Pacman.' >&2; exit 1;
-}
 probe() { curl --fail --silent --show-error --location --retry 2 --max-time 25 -o /dev/null "$1"; }
 probe https://archive.ubuntu.com/ubuntu/dists/stonking/InRelease
 probe https://security.ubuntu.com/ubuntu/dists/stonking-security/InRelease
@@ -52,6 +39,13 @@ if [[ $ID == arch ]]; then
     )
     missing=$(pacman -T "${live_packages[@]}") || [[ $? == 127 ]]
     if [[ -n $missing ]] || ! check_gtk >/dev/null 2>&1; then
+        # Expanding the ISO's tmpfs limit does not reserve RAM.
+        cow=/run/archiso/cowspace
+        if [[ $(findmnt -rn -o FSTYPE --mountpoint "$cow") == tmpfs &&
+              $(df -B1 --output=size "$cow" | tail -1) -lt $((4 * 1024**3)) ]]; then
+            mount -o remount,size=4G "$cow" ||
+                echo 'Could not expand the Arch ISO overlay. Pacman will use the available space.' >&2
+        fi
         if [[ ! -e /etc/pacman.d/gnupg/pubring.gpg && ! -e /etc/pacman.d/gnupg/pubring.kbx ]]; then
             pacman-key --init
         fi
