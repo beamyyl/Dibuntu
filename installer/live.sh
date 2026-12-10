@@ -26,9 +26,9 @@ trap 'rm -rf -- "$work"' EXIT
 # allocating RAM up front or touching a physical disk.
 if [[ $ID == arch && $(df -B1 --output=avail / | tail -1) -lt $((3 * 1024**3)) ]]; then
     cow=/run/archiso/cowspace
-    [[ $(findmnt -rn -o FSTYPE --mountpoint "$cow") == tmpfs &&
-       $(awk '/^MemAvailable:/ {print $2}' /proc/meminfo) -ge $((4 * 1024**2)) ]] || {
-        echo 'The live session needs at least 4 GiB of available RAM to expand its overlay.' >&2; exit 1;
+    [[ $(findmnt -rn -o FSTYPE --mountpoint "$cow") == tmpfs ]] || {
+        echo 'Could not find the Arch ISO writable overlay at /run/archiso/cowspace.' >&2
+        exit 1
     }
     mount -o remount,size=4G "$cow"
 fi
